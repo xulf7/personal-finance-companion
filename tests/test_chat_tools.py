@@ -16,7 +16,7 @@ from app.chat import ChatService
 from app.chat_tools import ChatTools
 from app.demo import budget, summary
 from app.md import MDService
-from app.md_provider import ASSETS, MockProvider
+from app.md_provider import ASSETS, DEMO_METAL_ASSETS, MockProvider
 from app.storage import Store
 from test_archive import completion as archive_completion
 from test_storage import StorageCase
@@ -94,6 +94,20 @@ class ChatToolTests(StorageCase):
         self.assertEqual(self.tool_result('calculate_savings', args)['months'], 6)
         args['saved'] = amount(None, None, 'sp_savings_budget')
         self.assertFalse(self.tool_result('calculate_savings', args)['ok'])
+
+    def test_market_tool_returns_gold_and_silver_with_explicit_distinct_units(self):
+        gold, silver = DEMO_METAL_ASSETS
+        gold_result = self.tool_result("query_market", {"asset_id": gold.asset_id, "metric": "spot_price"})
+        silver_result = self.tool_result("query_market", {"asset_id": silver.asset_id, "metric": "spot_price"})
+        self.assertTrue(gold_result["ok"])
+        self.assertTrue(silver_result["ok"])
+        self.assertEqual(gold_result["display_unit"], "CNY/克")
+        self.assertEqual(silver_result["display_unit"], "CNY/千克")
+        self.assertTrue(gold_result["data"]["is_simulated"])
+        self.assertTrue(silver_result["data"]["is_simulated"])
+        self.assertIn("不是实时价", gold_result["notice"])
+        self.assertIn("Ag(T+D)", silver_result["notice"])
+        self.assertIn("不能直接比较名义价格", silver_result["notice"])
 
     def test_strict_contract_unknown_tool_invalid_amounts_extra_fields_and_no_match(self):
         self.assertEqual(self.tool_result('execute_sql', {})['error']['code'], 'unknown_tool')
@@ -402,6 +416,17 @@ class ChatToolTests(StorageCase):
         with db.connection(self.database,write=True) as conn: conn.execute('DELETE FROM md_cache')
         missing=tools.execute('query_market',json.dumps({'asset_id':ASSETS[0].asset_id,'metric':'price'}))
         self.assertFalse(missing['ok']); self.assertIsNone(missing['data'])
+
+    def test_chat_market_catalog_exposes_gold_and_silver_with_distinct_units(self):
+        schemas = self.tools.schemas()
+        market_schema = next(item["function"] for item in schemas if item["function"]["name"] == "query_market")
+        self.assertIn("spot_price", market_schema["parameters"]["properties"]["metric"]["enum"])
+        for asset, unit in zip(DEMO_METAL_ASSETS, ("CNY/克", "CNY/千克")):
+            result = self.tools.execute("query_market", json.dumps({"asset_id": asset.asset_id, "metric": "spot_price"}))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["display_unit"], unit)
+            self.assertTrue(result["data"]["is_simulated"])
+            self.assertIn("非实时", result["notice"])
 
     def test_md_result_metadata_reaches_model_and_app_provider_is_used(self):
         for provider_id,asset_id,metric in [('mock-fixed-v1',ASSETS[0].asset_id,'price'),('akshare-real-daily-v1','cn:index:SHS:000001','index_level')]:

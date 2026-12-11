@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import httpx
 import ssl
@@ -116,6 +117,58 @@ class LLMCheckTests(unittest.TestCase):
         code,out,err,_=self.cli(value=success(usage={'prompt_tokens':12}))
         self.assertEqual(code,0,err)
         self.assertNotIn('总计',out)
+
+    def test_stream_completion_yields_incremental_text_and_final_check_result(self):
+        config = llm.LLMConfig("https://llm.unit.test/v1", "qwen-plus", FAKE_KEY)
+        text = "流式文本片段。" * 20
+        chunks = [
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=text[:45], tool_calls=None))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=text[45:], tool_calls=None))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[], usage=None),
+        ]
+        client = Mock()
+        client.chat.completions.create.return_value = iter(chunks)
+        events = list(llm.stream_complete(config, [{"role": "user", "content": "测试"}], client=client))
+        self.assertEqual("".join(item["text"] for item in events if item["type"] == "delta"), text)
+        result = next(item["result"] for item in events if item["type"] == "result")
+        self.assertEqual(result.reply, text)
+        self.assertEqual(result.model, "qwen-plus")
+        kwargs = client.chat.completions.create.call_args.kwargs
+        self.assertTrue(kwargs["stream"])
+        self.assertEqual(kwargs["stream_options"], {"include_usage": True})
+        self.assertEqual(kwargs["messages"], [{"role": "user", "content": "测试"}])
+        client.close.assert_not_called()  # 外部传入的客户端归调用方管理。
+
+    def test_stream_redacts_secrets_even_when_they_cross_chunk_boundaries(self):
+        config = llm.LLMConfig("https://llm.unit.test/v1", "qwen-plus", FAKE_KEY)
+        secret_text = "前缀" + FAKE_KEY + "后缀"
+        chunks = [
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=secret_text[:19], tool_calls=None))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=secret_text[19:], tool_calls=None))], usage=None),
+        ]
+        client = Mock()
+        client.chat.completions.create.return_value = iter(chunks)
+        events = list(llm.stream_complete(config, [{"role": "user", "content": "测试"}], client=client))
+        emitted = "".join(item["text"] for item in events if item["type"] == "delta")
+        result = next(item["result"] for item in events if item["type"] == "result")
+        self.assertNotIn(FAKE_KEY, emitted)
+        self.assertNotIn(FAKE_KEY, result.reply)
+        self.assertIn("[已脱敏]", emitted)
+
+    def test_stream_completion_assembles_tool_call_deltas_without_executing_them(self):
+        config = llm.LLMConfig("https://llm.unit.test/v1", "qwen-plus", FAKE_KEY)
+        chunks = [
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[SimpleNamespace(index=0, id="call_1", function=SimpleNamespace(name="query_", arguments='{"asset_'))]))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="market", arguments='id":"gold"}'))]))], usage=None),
+        ]
+        client = Mock()
+        client.chat.completions.create.return_value = iter(chunks)
+        events = list(llm.stream_complete(config, [{"role": "user", "content": "查行情"}], client=client,
+                                          tools=[{"type": "function"}], tool_choice="auto"))
+        result = next(item["result"] for item in events if item["type"] == "result")
+        self.assertEqual(len(result.tool_calls), 1)
+        self.assertEqual(result.tool_calls[0]["function"]["name"], "query_market")
+        self.assertEqual(result.tool_calls[0]["function"]["arguments"], '{"asset_id":"gold"}')
 
     def test_default_sdk_client_has_no_retry_redirect_and_normal_tls(self):
         client=llm._make_client(llm.load_config(),30)
@@ -229,6 +282,7 @@ class LLMCheckTests(unittest.TestCase):
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 original_read = Path.read_text
 def guarded_read(path, *args, **kwargs):
@@ -336,6 +390,7 @@ import io, json, runpy
 from unittest.mock import Mock, patch
 from app.config import Config
 from pathlib import Path
+from types import SimpleNamespace
 assert Config.PROJECT_ROOT.name == 'project copy'
 from types import SimpleNamespace
 completion = SimpleNamespace(model_dump=lambda **kwargs: {'choices':[{'message':{'content':'OK'}}], 'model':'offline-fake'})

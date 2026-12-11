@@ -311,6 +311,72 @@
     finally { button.disabled = false; }
   });
   $("message-text").addEventListener("input", () => { if (state.active) state.drafts.set(state.active, $("message-text").value); });
+  async function streamChat(id, content, requestId) {
+    const userRow = node("article", undefined, "message message-user");
+    userRow.append(node("p", "用户 · 正在提交", "meta"), node("p", content, "preserve-text"));
+    const assistantRow = node("article", undefined, "message message-assistant");
+    assistantRow.append(node("p", "助手 · 正在生成回复…", "meta"));
+    const answerText = node("p", "", "preserve-text");
+    assistantRow.append(answerText);
+    if (state.active === id) {
+      $("messages").append(userRow, assistantRow);
+      assistantRow.scrollIntoView({block: "nearest"});
+    }
+
+    const response = await fetch(`${root}/conversations/${encodeURIComponent(id)}/chat/stream`, {
+      method: "POST", cache: "no-store", credentials: "same-origin",
+      headers: {Accept: "text/event-stream", "Content-Type": "application/json"},
+      body: JSON.stringify({content, request_id: requestId})
+    });
+    if (!response.ok) {
+      let payload;
+      try { payload = await response.json(); } catch { payload = null; }
+      throw new Error(payload?.error?.message || "流式请求未能启动，请重新读取会话状态。");
+    }
+    if (!response.body?.getReader) throw new Error("当前浏览器不支持流式读取，请升级浏览器后重试。输入已保留。");
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let completed = null;
+    function handleFrame(frame) {
+      const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
+      if (!data) return;
+      let event;
+      try { event = JSON.parse(data); } catch { throw new Error("流式响应格式异常；请重新读取会话确认状态。"); }
+      if (event.type === "delta" && typeof event.text === "string") {
+        answerText.textContent += event.text;
+        assistantRow.querySelector(".meta").textContent = "助手 · 正在生成回复…";
+        assistantRow.scrollIntoView({block: "nearest"});
+      } else if (event.type === "complete") {
+        completed = event.turn;
+        assistantRow.querySelector(".meta").textContent = completed?.status === "succeeded" ? "助手 · 回复已保存" : "助手 · 回复未完成";
+      } else if (event.type === "error") {
+        throw new Error(event.message || "流式连接中断，请重新读取会话状态。");
+      }
+    }
+    try {
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, {stream: true});
+        let boundary;
+        while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
+          const frame = buffer.slice(0, boundary);
+          const separator = buffer.slice(boundary).match(/^\r?\n\r?\n/)[0];
+          buffer = buffer.slice(boundary + separator.length);
+          handleFrame(frame);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) handleFrame(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+    if (!completed) throw new Error("流式连接结束，但没有收到最终保存状态。请重新读取会话，不要直接重复发送。");
+    return completed;
+  }
+
   async function sendChat(id, content, retryId = null) {
     if (state.sending || !id) return;
     if (retryId && !await confirmAction("重试原问题", "将使用已保存的用户原文重新请求模型，不再插入用户消息；可能再次计费。")) return;
@@ -321,10 +387,10 @@
     const request = retryId ? null : (previous?.content === content ? previous : {id: crypto.randomUUID(), content});
     if (request) state.chatRequests.set(id, request); // HTTP 结果不确定时再次提交沿用同一标识。
     state.sending = true; $("message-send").disabled = true;
-    say("chat-status", "正在等待模型回复，请勿重复点击…");
+    say("chat-status", "正在生成回复，请勿重复点击…");
     try {
       const base = `/conversations/${encodeURIComponent(id)}/chat`;
-      const turn = retryId ? await api(`${base}/${encodeURIComponent(retryId)}/retry`, "POST", {}) : await api(base, "POST", {content, request_id: request.id});
+      const turn = retryId ? await api(`${base}/${encodeURIComponent(retryId)}/retry`, "POST", {}) : await streamChat(id, content, request.id);
       if (request) state.chatRequests.delete(id);
       if (!retryId && state.drafts.get(id) === content) state.drafts.set(id, "");
       if (state.active === id) $("message-text").value = state.drafts.get(id) || "";
@@ -466,19 +532,19 @@
   }
   $("changes-reload").addEventListener("click", loadChanges);
 
-  const metricNames = {price: "股票价格", nav: "基金净值", index_level: "指数点位"};
+  const metricNames = {price: "股票价格", nav: "基金净值", index_level: "指数点位", spot_price: "贵金属日线收盘价"};
   const refreshNames = {not_requested: "仅查看缓存", not_needed: "命中有效缓存", updated: "刷新成功", failed: "本次刷新失败", superseded: "本次结果未覆盖已有缓存"};
   function drawMarket(model) {
     const {asset, result, loading, error} = model;
     const row = result?.data;
     const simulated = row?.is_simulated ?? asset.is_simulated;
-    model.card.replaceChildren(node("h3", asset.display_name), node("span", simulated ? "模拟数据" : "真实日线数据（非实时）", "badge"));
+    model.card.replaceChildren(node("h3", asset.display_name), node("span", simulated ? "模拟数据" : asset.asset_type === "commodity" ? "真实历史日线（非实时）" : "真实日线数据（非实时）", "badge"));
     const provider = row?.provider_id ?? asset.provider_id;
-    const upstream = {stock: "东方财富 · 不复权日线收盘", index: "新浪财经 · 日线收盘", fund: "天天基金/东方财富 · 正式单位净值"};
+    const upstream = {stock: "东方财富 · 不复权日线收盘", index: "新浪财经 · 日线收盘", fund: "天天基金/东方财富 · 正式单位净值", commodity: "上海黄金交易所 · 历史行情"};
     model.card.append(node("p", `来源：${provider}${simulated ? "" : ` / AKShare / ${upstream[asset.asset_type]}`}`));
     model.card.append(node("p", metricNames[asset.metrics[0].metric]), node("p", row ? row.value : "暂无数据", "quote-value"));
     if (row) {
-      const unit = {currency_per_share: `${row.currency}/股`, currency_per_unit: `${row.currency}/份`, points: "点（无币种）"}[row.unit];
+      const unit = {currency_per_share: `${row.currency}/股`, currency_per_unit: `${row.currency}/份`, points: "点（无币种）", cny_per_gram: "CNY/克", cny_per_kg: "CNY/千克"}[row.unit];
       model.card.append(node("p", `单位：${unit}`), node("p", row.data_time_kind === "date" ? `数据日期：${row.data_time}（仅日期）` : `数据时间：${time(row.data_time)}`), node("p", `获取时间：${time(row.fetched_at)}`, "meta"), node("p", `过期时间：${time(row.expires_at)}`, "meta"));
     }
     if (result) {

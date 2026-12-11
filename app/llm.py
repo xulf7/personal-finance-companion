@@ -232,6 +232,120 @@ def complete(config, messages, *, max_tokens=1024, timeout=60, client=None, tool
             client.close()
 
 
+
+def stream_complete(config, messages, *, max_tokens=1024, timeout=60, client=None, tools=None, tool_choice="auto"):
+    """以增量事件返回模型文本，结束时返回与 complete 相同的 CheckResult。"""
+    from openai import APIConnectionError, APITimeoutError, APIStatusError, APIResponseValidationError
+    logging.getLogger("openai._base_client").disabled = True
+    logging.getLogger("httpx").disabled = True
+    logging.getLogger("httpcore").setLevel(logging.CRITICAL + 1)
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+        raise LLMError("config", "模型输出上限须为 1–4096 的整数。")
+    owned = client is None
+    active_stream = None
+    try:
+        client = _make_client(config, timeout) if owned else client
+
+        def safe(value):
+            if isinstance(value, str):
+                return redact(value, config.api_key)
+            if isinstance(value, list):
+                return [safe(item) for item in value]
+            if isinstance(value, dict):
+                return {key: safe(item) for key, item in value.items()}
+            return value
+
+        options = {"tools": safe(tools), "tool_choice": tool_choice} if tools else {}
+        active_stream = client.chat.completions.create(
+            model=config.model, messages=safe(messages), stream=True, stream_options={"include_usage": True},
+            max_tokens=max_tokens, extra_body={"enable_thinking": False}, **options,
+        )
+        content_parts = []
+        tool_parts = {}
+        model_name = None
+        usage = None
+        pending = ""
+
+        def take_safe_prefix(final=False):
+            nonlocal pending
+            cut = len(pending) if final else max(0, len(pending) - len(config.api_key) + 1)
+            if cut:
+                for match in re.finditer(re.escape(config.api_key), pending):
+                    if match.start() < cut < match.end():
+                        cut = match.start()
+                        break
+                if cut:
+                    safe_piece = redact(pending[:cut], config.api_key)
+                    pending = pending[cut:]
+                    if safe_piece:
+                        return {"type": "delta", "text": safe_piece}
+            return None
+
+        for chunk in active_stream:
+            model_name = getattr(chunk, "model", None) or model_name
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                raw_usage = chunk_usage.model_dump(mode="json", warnings=False) if hasattr(chunk_usage, "model_dump") else chunk_usage
+                if isinstance(raw_usage, dict):
+                    usage = {key: raw_usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens") if raw_usage.get(key) is not None}
+            for choice in getattr(chunk, "choices", []) or []:
+                delta = getattr(choice, "delta", None)
+                piece = getattr(delta, "content", None) if delta is not None else None
+                if piece is not None:
+                    if not isinstance(piece, str):
+                        raise LLMError("response", "响应格式异常：模型文本片段无效。")
+                    content_parts.append(piece)
+                    pending += piece
+                    safe_event = take_safe_prefix()
+                    if safe_event:
+                        yield safe_event
+                for call in (getattr(delta, "tool_calls", None) or []) if delta is not None else []:
+                    index = getattr(call, "index", None)
+                    if type(index) is not int or not 0 <= index < 16:
+                        raise LLMError("response", "响应格式异常：工具调用索引无效。")
+                    item = tool_parts.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    call_id = getattr(call, "id", None)
+                    if call_id:
+                        item["id"] += call_id
+                    function = getattr(call, "function", None)
+                    name = getattr(function, "name", None) if function is not None else None
+                    arguments = getattr(function, "arguments", None) if function is not None else None
+                    if name:
+                        item["function"]["name"] += name
+                    if arguments:
+                        item["function"]["arguments"] += arguments
+        final_event = take_safe_prefix(final=True)
+        if final_event:
+            yield final_event
+        normalized_calls = [tool_parts[index] for index in sorted(tool_parts)]
+        payload = {"choices": [{"message": {"content": "".join(content_parts), "tool_calls": normalized_calls}}],
+                   "model": model_name, "usage": usage}
+        result = _parse_response(payload, config.api_key, allow_tools=bool(tools))
+        yield {"type": "result", "result": result}
+    except APITimeoutError:
+        raise LLMError("timeout", "模型请求超时；服务端可能已处理并计费，请明确重试，程序不会自动重试。") from None
+    except APIStatusError as exc:
+        raise _http_error(exc.status_code) from None
+    except APIConnectionError:
+        raise LLMError("network", "模型连接失败，请检查网络、代理及证书信任；程序不会自动重试。") from None
+    except (APIResponseValidationError, ValueError, AttributeError, TypeError):
+        raise LLMError("response", "响应格式异常：未获得有效模型回复或用量。") from None
+    except LLMError:
+        raise
+    except Exception:
+        raise LLMError("internal", "模型调用未完成，敏感异常详情已隐藏；程序不会自动重试。") from None
+    finally:
+        if active_stream is not None and hasattr(active_stream, "close"):
+            try:
+                active_stream.close()
+            except Exception:
+                pass
+        if owned and client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
 def check_connection(config, *, client=None):
     return complete(config, [{"role": "user", "content": CHECK_MESSAGE}],
                     max_tokens=64, timeout=TIMEOUT_SECONDS, client=client)
