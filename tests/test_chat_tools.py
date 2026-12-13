@@ -168,6 +168,20 @@ class ChatToolTests(StorageCase):
             result = self.tool_result('search_history', {'keyword':keyword, 'limit':1})
             self.assertEqual([r['id'] for r in result['records']], [saved['id']])
 
+    def test_stream_unavailable_savings_suppresses_unverified_preview_and_saved_guess(self):
+        completion = Mock(side_effect=[
+            calls(tool_call("calculate_savings", scenario(monthly="0"))),
+            answer("猜测要12个月"),
+        ])
+        service = ChatService(self.database, completion=completion)
+        events = list(service.stream(self.session["id"], "每月没有存入，需要多久？", "zero"))
+        self.assertEqual(events[0], {"type": "tool", "message": "正在计算储蓄目标"})
+        preview = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertNotIn("12个月", preview)
+        self.assertIn("月存入为零", preview)
+        self.assertEqual(preview, events[-1]["turn"]["assistant_message"]["content"])
+        self.assertEqual(events[-1]["turn"]["usage"], {"total_tokens": 15})
+
     def test_http_savings_unavailable_replaces_model_guess_and_replays_saved_reason(self):
         mismatch = scenario(); mismatch['saved']['currency'] = 'USD'
         currency_unknown = scenario(); currency_unknown['monthly']['currency'] = None
@@ -556,7 +570,7 @@ class ToolSDKTests(StorageCase):
                 self.assertEqual(body['messages'][-2]['tool_calls'][0]['id'],'call-1')
                 self.assertNotIn(key,request.content.decode())
                 message={'role':'assistant','content':'完成'+key}
-            return httpx.Response(200,json={'choices':[{'message':message}],'model':'qwen-plus','usage':{'total_tokens':4}})
+            return httpx.Response(200,json={'choices':[{'finish_reason':'tool_calls' if message.get('tool_calls') else 'stop','message':message}],'model':'qwen-plus','usage':{'total_tokens':4}})
         config=llm.LLMConfig('https://unit.test/compatible-mode/v1','qwen-plus',key)
         client=OpenAI(api_key=key,base_url=config.base_url,max_retries=0,
                       http_client=DefaultHttpxClient(transport=httpx.MockTransport(handle),follow_redirects=False))
@@ -573,5 +587,5 @@ class ToolSDKTests(StorageCase):
         invalid=[{'id':'invalid id','type':'function','function':{'name':'search_history','arguments':'{}'}},
                  tool_call('search_history','x'*4001)]
         for call in invalid:
-            with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'message':{'tool_calls':[call]}}]},key,allow_tools=True)
-        with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'message':{'tool_calls':[tool_call('search_history',{})]}}]},key)
+            with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'finish_reason':'tool_calls','message':{'tool_calls':[call]}}]},key,allow_tools=True)
+        with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'finish_reason':'tool_calls','message':{'tool_calls':[tool_call('search_history',{})]}}]},key)

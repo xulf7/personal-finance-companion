@@ -315,10 +315,11 @@
     const userRow = node("article", undefined, "message message-user");
     userRow.append(node("p", "用户 · 正在提交", "meta"), node("p", content, "preserve-text"));
     const assistantRow = node("article", undefined, "message message-assistant");
-    assistantRow.append(node("p", "助手 · 正在生成回复…", "meta"));
+    assistantRow.append(node("p", "助手 · 生成中（暂未保存）…", "meta"));
     const answerText = node("p", "", "preserve-text");
     assistantRow.append(answerText);
     if (state.active === id) {
+      $("messages").querySelector(".empty")?.remove();
       $("messages").append(userRow, assistantRow);
       assistantRow.scrollIntoView({block: "nearest"});
     }
@@ -346,10 +347,15 @@
       try { event = JSON.parse(data); } catch { throw new Error("流式响应格式异常；请重新读取会话确认状态。"); }
       if (event.type === "delta" && typeof event.text === "string") {
         answerText.textContent += event.text;
-        assistantRow.querySelector(".meta").textContent = "助手 · 正在生成回复…";
+        assistantRow.querySelector(".meta").textContent = "助手 · 生成中（暂未保存）…";
         assistantRow.scrollIntoView({block: "nearest"});
+      } else if (event.type === "tool") {
+        // 前一轮文字是工具调用前的临时说明，不属于正式回答。
+        answerText.textContent = "";
+        assistantRow.querySelector(".meta").textContent = `助手 · ${event.message}…`;
       } else if (event.type === "complete") {
         completed = event.turn;
+        answerText.textContent = completed?.assistant_message?.content ?? "";
         assistantRow.querySelector(".meta").textContent = completed?.status === "succeeded" ? "助手 · 回复已保存" : "助手 · 回复未完成";
       } else if (event.type === "error") {
         throw new Error(event.message || "流式连接中断，请重新读取会话状态。");
@@ -371,6 +377,7 @@
       buffer += decoder.decode();
       if (buffer.trim()) handleFrame(buffer);
     } finally {
+      if (!completed) await reader.cancel().catch(() => {});
       reader.releaseLock();
     }
     if (!completed) throw new Error("流式连接结束，但没有收到最终保存状态。请重新读取会话，不要直接重复发送。");

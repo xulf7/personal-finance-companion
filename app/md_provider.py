@@ -1,7 +1,7 @@
 """有限目录与提供器；AKShare 延迟导入，所有缓存规则由 MDService 管理。"""
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from numbers import Real
 from typing import Protocol
@@ -123,8 +123,9 @@ class AkShareProvider:
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             raise ValidationError("市场日期时钟必须包含时区")
         local = now.astimezone(CHINA)
-        # 日线接口盘中可能含当日未完成的 K 线，15:00 前只选此前日期。
-        close_day = local.date() if local.hour >= 15 else local.date() - timedelta(days=1)
+        # 按日间收盘时间筛选源日期，夜盘不推算下一交易日。
+        cutoff = time(15, 30) if asset.asset_type == "commodity" else time(15)
+        close_day = local.date() if local.time() >= cutoff else local.date() - timedelta(days=1)
         import akshare as ak
         # 1.20.18 使用的 AKShare 函数均无 timeout 参数，沿用其原生 HTTP 默认 (10, 60) 秒。
         # 不修改全局网络库/配置，不额外重试，不失败回退 mock。

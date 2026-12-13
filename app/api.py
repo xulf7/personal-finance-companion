@@ -150,9 +150,11 @@ def chat_stream(conversation_id):
             payload = {"type": "error", "code": "stream_failed", "message": "流式连接未完成；请重新读取会话确认原问题状态，不要直接重复发送。"}
             yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
-    return Response(generate(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-store", "X-Accel-Buffering": "no", "Connection": "keep-alive"
+    result = Response(generate(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-store", "X-Accel-Buffering": "no"
     })
+    result.call_on_close(events.close)
+    return result
 
 
 @api.get("/conversations/<conversation_id>/summaries")

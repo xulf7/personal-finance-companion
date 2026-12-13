@@ -69,6 +69,19 @@ class MarketProviderTests(StorageCase):
         self.modules.start()
         self.addCleanup(self.modules.stop)
 
+    def test_china_daily_close_boundaries_and_night_session(self):
+        for hour, minute in [(14, 59), (15, 0), (15, 29), (15, 30), (16, 0), (21, 0)]:
+            self.now = datetime(2026, 10, 30, hour - 8, minute, tzinfo=timezone.utc)
+            for asset in REAL_ASSETS[:2] + PRECIOUS_METAL_ASSETS:
+                with self.subTest(time=(hour, minute), asset=asset.code):
+                    cutoff = (15, 30) if asset.asset_type == "commodity" else (15, 0)
+                    expected = "2026-10-30" if (hour, minute) >= cutoff else "2026-10-29"
+                    self.assertEqual(self.provider.fetch(asset, asset.metric)["data_time"], expected)
+        for asset in PRECIOUS_METAL_ASSETS:
+            for hour in (4, 17):  # 北京时间周日中午及周一凌晨，无新日线。
+                self.now = datetime(2026, 11, 1, hour, tzinfo=timezone.utc)
+                self.assertEqual(self.provider.fetch(asset, asset.metric)["data_time"], "2026-10-30")
+
     def test_default_and_environment_selection_and_unknown_provider(self):
         self.assertEqual(MDService.from_app(self.app).provider_id, MockProvider.provider_id)
         with patch.dict(os.environ, {"MD_PROVIDER_ID": AkShareProvider.provider_id}):

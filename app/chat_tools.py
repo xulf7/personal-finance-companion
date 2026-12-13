@@ -200,7 +200,10 @@ class ChatTools:
                 "cny_per_gram": "CNY/克", "cny_per_kg": "CNY/千克"}[definition["unit"]]
         notice = "必须注明数据时间、来源、单位和模拟/过期状态；fresh仅指缓存最近获取，绝非实时行情。"
         if asset["asset_type"] == "commodity":
-            notice += "贵金属数据为上海黄金交易所历史日线收盘，不是实时价；Ag(T+D)是白银延期交收合约，不等同于所有现货白银报价。黄金按元/克、白银按元/千克报价，不能直接比较名义价格。"
+            if result["data"]:
+                notice += ("本次为虚构模拟样例，不是交易所实际价格。" if result["data"]["is_simulated"]
+                           else "本次为真实历史日线（非模拟、非实时），来源 AKShare / 上海黄金交易所，按 data_time 报收盘价。")
+            notice += "贵金属数据为上海黄金交易所历史日线收盘口径，不是实时价；Ag(T+D)是白银延期交收合约，不设到期日，有保证金和延期补偿费收付，不等同于所有现货白银报价。黄金按元/克、白银按元/千克报价，不能直接比较名义价格。"
         return {"ok": result["data"] is not None, "asset": asset, **result,
                 "display_unit": unit, "notice": notice}
 

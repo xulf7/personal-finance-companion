@@ -26,7 +26,7 @@ FAKE_KEY = "sk-FAKE-ONLY-SECRET-abcdef0123456789"
 
 
 def success(**changes):
-    return {"choices": [{"message": {"role": "assistant", "content": "连接成功。"}}],
+    return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "连接成功。"}}],
             "model": "qwen-response-model", "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
             **changes}
 
@@ -81,7 +81,7 @@ class LLMCheckTests(unittest.TestCase):
         self.assertEqual(request.extensions['timeout'], {'connect':30,'read':30,'write':30,'pool':30})
         self.assertIn('qwen-response-model', out)
         self.assertIn('15', out)
-        code, out, err, _ = self.cli(value=success(choices=[{'message':{'content':FAKE_KEY}}],model=FAKE_KEY))
+        code, out, err, _ = self.cli(value=success(choices=[{'finish_reason':'stop','message':{'content':FAKE_KEY}}],model=FAKE_KEY))
         self.assertEqual(code, 0, err)
         self.assertNotIn(FAKE_KEY, out + err)
 
@@ -101,8 +101,8 @@ class LLMCheckTests(unittest.TestCase):
             recorder.requests.assert_called_once()
 
     def test_sdk_missing_reply_usage_invalid_response_and_size(self):
-        for value in [b'not JSON', b'\xff', {}, {'error':FAKE_KEY}, success(choices=[]), success(choices=[{'message':{'content':' '}}]),
-                      success(choices=[{'message':{'content':[]}}]), success(choices=[{'message':{'content':'x'*20001}}]),
+        for value in [b'not JSON', b'\xff', {}, {'error':FAKE_KEY}, success(choices=[]), success(choices=[{'finish_reason':'stop','message':{'content':' '}}]),
+                      success(choices=[{'finish_reason':'stop','message':{'content':[]}}]), success(choices=[{'finish_reason':'stop','message':{'content':'x'*20001}}]),
                       success(usage={'total_tokens':-1}), success(usage={'total_tokens':FAKE_KEY})]:
             with self.subTest(value=type(value).__name__):
                 code,out,err,recorder=self.cli(value=value)
@@ -118,13 +118,18 @@ class LLMCheckTests(unittest.TestCase):
         self.assertEqual(code,0,err)
         self.assertNotIn('总计',out)
 
+    def test_nonstream_requires_normal_finish(self):
+        for reason in (None, "length", "content_filter", "tool_calls"):
+            with self.subTest(reason=reason), self.assertRaises(llm.LLMError):
+                llm._parse_response(success(choices=[{"finish_reason": reason, "message": {"content": "部分"}}]), FAKE_KEY)
+
     def test_stream_completion_yields_incremental_text_and_final_check_result(self):
         config = llm.LLMConfig("https://llm.unit.test/v1", "qwen-plus", FAKE_KEY)
         text = "流式文本片段。" * 20
         chunks = [
             SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=text[:45], tool_calls=None))], usage=None),
-            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=text[45:], tool_calls=None))], usage=None),
-            SimpleNamespace(model="qwen-plus", choices=[], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(content=text[45:], tool_calls=None))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[], usage={"total_tokens": 42}),
         ]
         client = Mock()
         client.chat.completions.create.return_value = iter(chunks)
@@ -133,6 +138,7 @@ class LLMCheckTests(unittest.TestCase):
         result = next(item["result"] for item in events if item["type"] == "result")
         self.assertEqual(result.reply, text)
         self.assertEqual(result.model, "qwen-plus")
+        self.assertEqual(result.usage, {"total_tokens": 42})
         kwargs = client.chat.completions.create.call_args.kwargs
         self.assertTrue(kwargs["stream"])
         self.assertEqual(kwargs["stream_options"], {"include_usage": True})
@@ -144,7 +150,7 @@ class LLMCheckTests(unittest.TestCase):
         secret_text = "前缀" + FAKE_KEY + "后缀"
         chunks = [
             SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=secret_text[:19], tool_calls=None))], usage=None),
-            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=secret_text[19:], tool_calls=None))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(content=secret_text[19:], tool_calls=None))], usage=None),
         ]
         client = Mock()
         client.chat.completions.create.return_value = iter(chunks)
@@ -159,7 +165,7 @@ class LLMCheckTests(unittest.TestCase):
         config = llm.LLMConfig("https://llm.unit.test/v1", "qwen-plus", FAKE_KEY)
         chunks = [
             SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[SimpleNamespace(index=0, id="call_1", function=SimpleNamespace(name="query_", arguments='{"asset_'))]))], usage=None),
-            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="market", arguments='id":"gold"}'))]))], usage=None),
+            SimpleNamespace(model="qwen-plus", choices=[SimpleNamespace(finish_reason="tool_calls", delta=SimpleNamespace(content=None, tool_calls=[SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="market", arguments='id":"gold"}'))]))], usage=None),
         ]
         client = Mock()
         client.chat.completions.create.return_value = iter(chunks)
@@ -393,7 +399,7 @@ from pathlib import Path
 from types import SimpleNamespace
 assert Config.PROJECT_ROOT.name == 'project copy'
 from types import SimpleNamespace
-completion = SimpleNamespace(model_dump=lambda **kwargs: {'choices':[{'message':{'content':'OK'}}], 'model':'offline-fake'})
+completion = SimpleNamespace(model_dump=lambda **kwargs: {'choices':[{'finish_reason':'stop','message':{'content':'OK'}}], 'model':'offline-fake'})
 client = Mock()
 client.chat.completions.create.return_value = completion
 with patch('app.llm._make_client', return_value=client), patch('socket.create_connection', side_effect=AssertionError('network')):

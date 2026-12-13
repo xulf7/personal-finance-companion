@@ -64,12 +64,14 @@ PATCH 示例（虚构修改，需使用实际读取到的版本）：
 | --- | --- |
 | `GET /api/conversations/<id>/chat` | 返回 messages（稳定序号）和 turns（聊天请求状态），只读，不读取密钥或调用模型 |
 | `POST /api/conversations/<id>/chat` | 仅 `{"content":"问题","request_id":"稳定标识"}`，保存问题、调用模型并保存回复（完整 JSON 响应） |
-| `POST /api/conversations/<id>/chat/stream` | 相同请求字段；以 `text/event-stream` 返回 `data:` 事件，`delta` 携带文本片段，`complete` 携带最终 turn |
+| `POST /api/conversations/<id>/chat/stream` | 相同请求字段；以 `text/event-stream` 返回 `data:` 事件，`delta` 携带文本片段，`tool` 提示工具进度，`complete` 携带最终 turn |
 | `POST /api/conversations/<id>/chat/<request_id>/retry` | JSON `{}`，明确重试失败/占用期已结束的原问题，不新增用户消息；网页重试仍使用完整 JSON 路径 |
 
 业务层是 `ChatService`。content 最多 4000 字符；请求 ID 使用原有 1–100 字符标识规则，网页生成 UUID。客户端不能指定 role、system、模型、密钥或任意上下文。用户问题只保存一次，调用模型期间不持写事务，助手消息和成功状态在同一事务保存。成功的相同请求或重复重试直接返回保存结果；同 ID 不同会话/文本为 409。新请求遇到未完成问题同样 409，不同会话可并行。
 
-普通聊天成功 HTTP 包装 `{"data":turn}`；流式接口使用 SSE：每个 `data:` JSON 事件的 type 为 `delta`（增量文本）或 `complete`（最终 turn），异常时为 `error`（安全错误说明）。最终 turn 包含 id、conversation_id、status、can_retry、真实 user_message、assistant_message（尚无则 null）、model、usage、error、lease_until、updated_at。status 为 running/failed/succeeded，GET 将占用期结束但未确认完成的 running 显示为 interrupted；不在 GET 中更新数据库。usage 仅服务端实际提供的输入/输出/总计，可能 null，不估算。流式期间只保存用户原文；完整助手回复和成功状态仍在同一事务一次性保存，断线时沿用已有 lease/明确重试机制，不保存半截助手消息。
+普通聊天成功 HTTP 包装 `{"data":turn}`；流式接口使用 SSE：每个 `data:` JSON 事件的 type 为 `delta`（本轮预览文本）、`tool`（清空前一轮预览，显示 message 中的工具进度）或 `complete`（最终 turn），异常时为 `error`（安全错误说明）。最终 turn 包含 id、conversation_id、status、can_retry、真实 user_message、assistant_message（尚无则 null）、model、usage、error、lease_until、updated_at。status 为 running/failed/succeeded，GET 将占用期结束但未确认完成的 running 显示为 interrupted；不在 GET 中更新数据库。usage 仅服务端实际提供的输入/输出/总计，可能 null，不估算。流式期间只保存用户原文；完整助手回复和成功状态仍在同一事务一次性保存，显示以 complete 中保存的 assistant_message 为准。服务端确认未完成的流关闭时，按 attempt_id 将 running 标为 failed/disconnected，未能清理时沿用 lease。
+
+按[百炼兼容接口](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/)检查 finish_reason。文本须为 stop，工具须为 tool_calls 且参数能解析为 JSON 对象，允许末尾独立的空 choices 用量块。length、缺少标记、异常断流或不完整调用均不执行该轮工具、不保存部分回答。普通聊天、重试和归档同样校验完成标记。
 
 模型失败或回复保存失败仍可返回 HTTP 200 的 turn，必须检查 status/error，不能把 HTTP 成功当聊天成功。failed 保留原文且不存假助手消息；save_failed 明确“已取得模型回复但未保存”，重试可能再次计费。若处理状态也无法保存，则返回 503/chat_storage_failed，须重读会话确认，不反复发送。T08 工具版默认占用510秒，未到期同请求不再调用；过期后必须明确重试，新 attempt_id 阻止迟到旧回复覆盖。没有自动重试、后台恢复或精确的外部计费一次性保证。
 
@@ -174,7 +176,7 @@ missing_input、currency_mismatch、unreachable表示工具正常执行但没有
 
 三个接口统一通过 `MDService.from_app(app)` 选择目录和提供器；配置默认 `MD_PROVIDER_ID=mock-fixed-v1`，显式选择 `akshare-real-daily-v1` 后返回五个真实资产（股票、指数、基金、黄金 Au99.99、白银 Ag(T+D)）。配置错误在应用创建时明确报错，不回退。环境变量切换、重启和 CLI 查看方法见 [README](../README.md#akshare-真实日线切换刷新与查看)。请求体不允许临时指定其他提供器，须使用当前目录完整 ID；跨模式的 ID 返回 400。
 
-真实刷新示例：`{"asset_id":"cn:stock:SHA:600519","metric":"price"}`。真实记录 `provider_id=akshare-real-daily-v1`、`is_simulated=false`、`data_time_kind=date`。茅台为东方财富不复权日线收盘价，上证为新浪日线收盘点位，001186 为天天基金/东方财富正式单位净值；Au99.99 与 Ag(T+D) 通过上海黄金交易所历史日线读取，页面说明对应上游。15:00 前排除股票/指数未完成当日 K 线，基金允许公布延迟。数据日期与 fetched_at 分开，不保证日期等于今天。
+真实刷新示例：`{"asset_id":"cn:stock:SHA:600519","metric":"price"}`。真实记录 `provider_id=akshare-real-daily-v1`、`is_simulated=false`、`data_time_kind=date`。茅台为东方财富不复权日线收盘价，上证为新浪日线收盘点位，001186 为天天基金/东方财富正式单位净值；Au99.99 与 Ag(T+D) 通过上海黄金交易所历史日线读取，页面说明对应上游。北京时间 15:00 前排除股票/指数当日 K 线，15:30 前排除两项贵金属当日日线，基金允许公布延迟。数据日期与 fetched_at 分开，不保证日期等于今天。
 
 默认 TTL 300 秒，`fetched_at <= now < expires_at` 才 fresh，到期即 stale。fresh 不等于实时，必须显示模拟标记、数据时间和来源；基金只有日期时保留日期语义。响应错误时旧记录、获取时间和过期时间不变；有旧缓存则返回旧值及错误，无旧值则 data=null、missing、failed，不用 0 替代。superseded 返回已经保存的缓存及提示，不自动循环重试。提供器异常详情替换为安全中文提示，错误 code 与状态不丢失。
 

@@ -68,6 +68,18 @@ class MDMigrationTests(StorageCase):
         for name in ("001_initial.sql", "002_market_data.sql", "003_chat_requests.sql", "004_archive_workflow.sql"):
             shutil.copy2(db.MIGRATIONS_DIR / name, old / name)
         db.initialize(self.database, self.backups, migrations_dir=old)
+        # 在真实 v4 结构上构造带聊天、归档证据和 SP/CA 的非空升级样本。
+        from app.archive import ArchiveService
+        from app.chat import ChatService
+        from app.llm import CheckResult
+        from test_archive import completion
+        with patch.object(db, "migration_files", return_value=db.migration_files(old)):
+            seed_demo(self.database)
+            cid = self.store.create_conversation("迁移验收")["id"]
+            chat = ChatService(self.database, model=lambda _: CheckResult("请确认", "fake", None))
+            chat.send(cid, "把每月投资预算改为900，因为日常支出减少了", "upgrade")
+            archive = ArchiveService(self.database, model=lambda batch: completion(batch, candidate=True))
+            self.assertEqual(archive.generate(cid)["candidate_count"], 1)
         quote = (STOCK.asset_id, "price", "mock-fixed-v1", 1, "123.45000000", "CNY",
                  "currency_per_share", "datetime", "2026-01-15T07:00:00Z",
                  "2026-10-26T00:00:00.000000Z", "2026-10-26T00:05:00.000000Z", 1)
@@ -76,8 +88,18 @@ class MDMigrationTests(StorageCase):
                          (STOCK.asset_id, "虚构演示股票 DEMO001", "stock", "DEMO_EXCHANGE", "DEMO001"))
             conn.execute("INSERT INTO md_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", quote)
             conn.commit()
+        def snapshot(path):
+            tables = SP_CA_TABLES + ("chat_requests", "archive_requests", "archive_evidence", "md_assets", "md_cache")
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertFalse(conn.execute("PRAGMA foreign_key_check").fetchall())
+                return {table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in tables}
+
+        before = snapshot(self.database)
         result = self.initialize()
         self.assertEqual(result["version"], 5)
+        self.assertEqual(snapshot(result["backup"]), before)
+        self.assertEqual(snapshot(self.database), before)
         with db.connection(self.database) as conn:
             preserved = conn.execute("SELECT value, unit FROM md_cache WHERE asset_id=?", (STOCK.asset_id,)).fetchone()
             self.assertEqual(tuple(preserved), ("123.45000000", "currency_per_share"))
