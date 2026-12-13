@@ -1,8 +1,8 @@
 # SP/CA/MD 数据模型与服务
 
-当前为单用户、单份有效档案，使用标准库 `sqlite3`，没有 ORM。网页与 HTTP 接口通过服务读写；T05 新增聊天请求状态，T07 新增显式归档状态，当前结构版本 4。唯一真实状态来源是 SP；摘要与 Overview 属于历史解释，保存它们不会写入 SP。
+当前为单用户、单份有效档案，使用标准库 `sqlite3`，没有 ORM。网页与 HTTP 接口通过服务读写；T05 新增聊天请求状态，T07 新增显式归档状态，当前结构版本 5。唯一真实状态来源是 SP；摘要与 Overview 属于历史解释，保存它们不会写入 SP。
 
-MD 独立保存有限资产定义与当前行情缓存，默认 mock 固定虚构数据，也支持显式选择 AKShare 真实日线；均不保证实时性。T07 仅新增 004，不改写 001–003 或 SP/CA/MD 确认规则。
+MD 独立保存有限资产定义与当前行情缓存，默认 mock 固定虚构数据，也支持显式选择 AKShare 真实日线；均不保证实时性。T10 新增 005，扩展 MD 资产类型、指标和单位约束；既有 MD 数据迁移保留，SP/CA 规则不变。
 
 ## 表关系与字段
 
@@ -111,9 +111,9 @@ python -m flask --app app:create_app seed-demo
 python -B -m unittest discover -s tests -v
 ```
 
-当前 001 建立 SP/CA、002 新增 MD、003 新增聊天请求、004 新增归档工作流，结构版本为 4，与 SP 档案版本是两回事。初始化重复执行不丢失数据；已有版本 3 先备份再升级，只新增结构，不重填数据。启动和健康检查不连接业务库或模型。命令没有清库选项。
+当前 001 建立 SP/CA、002 新增 MD、003 新增聊天请求、004 新增归档工作流、005 扩展 MD 贵金属目录，结构版本为 5，与 SP 档案版本是两回事。初始化重复执行不丢失数据；已有版本 4 先备份再升级，005 通过新表复制既有资产和缓存后替换 MD 表，不重填 SP/CA，也不删除旧行情。启动和健康检查不连接业务库或模型。命令没有清库选项。
 
-下一次新增结构按顺序添加 `005_说明性英文名.sql`（文件名使用小写英文/数字/下划线），保留旧 SQL 原样。每个语句以分号结束，语句之间换行；不要写 BEGIN/COMMIT/ROLLBACK、自行修改版本记录或关闭外键，事务由 Python 管理。迁移须同时适用于已有库与从 001 顺序创建的新库；在独立临时库验证升级与失败回滚。
+下一次新增结构按顺序添加 `006_说明性英文名.sql`（文件名使用小写英文/数字/下划线），保留旧 SQL 原样。每个语句以分号结束，语句之间换行；不要写 BEGIN/COMMIT/ROLLBACK、自行修改版本记录或关闭外键，事务由 Python 管理。迁移须同时适用于已有库与从 001 顺序创建的新库；在独立临时库验证升级与失败回滚。
 
 初始化会核对版本、迁移文件 SHA-256（按 UTF-8 文本统一为 LF 后计算）、实际表/索引/约束结构及外键。发现未知旧表、结构被手改、迁移记录不匹配或版本高于代码时，停止并保留数据，需人工核对或编写兼容迁移，不能删库解决。SQL 迁移随代码复制并纳入 Git，数据库和备份不纳入 Git。
 
@@ -130,10 +130,12 @@ python -B -m unittest discover -s tests -v
 | `demo:stock:DEMO_EXCHANGE:DEMO001` | stock | price | currency_per_share / CNY | 123.45678901 |
 | `demo:fund:DEMO_FUNDS:DEMO001` | fund | nav | currency_per_unit / CNY | 1.23456789 |
 | `demo:index:DEMO_EXCHANGE:DEMO001` | index | index_level | points / NULL | 3456.78901234 |
+| `demo:commodity:SGE:AU9999` | commodity | spot_price | cny_per_gram / CNY | 700.00000000（虚构） |
+| `demo:commodity:SGE:AGTD` | commodity | spot_price | cny_per_kg / CNY | 8500.00000000（虚构） |
 
-名称均包含“虚构演示”，市场为 `DEMO_EXCHANGE` 或 `DEMO_FUNDS`，短代码均为 `DEMO001`。`md_assets` 对 `(asset_type, market, code)` 设唯一约束；资产定义与目录不一致时拒绝覆盖。
+五项名称均含“虚构演示”。前三项证券示例使用 `DEMO001` 短代码；两项贵金属使用 `DEMO_SGE` 市场和 Au99.99/Ag(T+D) 代码。`md_assets` 对 `(asset_type, market, code)` 设唯一约束；资产定义与目录不一致时拒绝覆盖。
 
-提供器提供 `provider_id`、布尔型 `is_simulated`、有限 `assets` 目录和 `fetch(asset, metric)`。服务仍兼容未声明 assets 的已有模拟替身（使用 ASSETS），真实实现显式声明 REAL_ASSETS。返回字典必须包含以下全部字段，不接受额外字段：
+提供器提供 `provider_id`、布尔型 `is_simulated`、有限 `assets` 目录和 `fetch(asset, metric)`。服务仍兼容未声明 assets 的已有模拟替身（使用 ASSETS）；MockProvider 显式声明五项 MOCK_ASSETS，AkShareProvider 显式声明五项 REAL_CATALOG_ASSETS（原 REAL_ASSETS 三项证券加 PRECIOUS_METAL_ASSETS 两项贵金属）。返回字典必须包含以下全部字段，不接受额外字段：
 
 | 字段 | 语义 |
 | --- | --- |
@@ -146,25 +148,27 @@ python -B -m unittest discover -s tests -v
 
 MD 的 `value` 规范化后保存为八位小数文本，不接受浮点数、布尔值、NaN、无穷值或需要舍入的数值；额外尾随零可接受。缺失字段或 `None` 值视为无效响应，不写入缓存、不用零替代；明确提供的零是合法值。MD 复用数值校验的八位参数，未修改 SP 两位金额精度或业务规则。
 
-日期必须是 `YYYY-MM-DD`，基金样例固定为 `2026-01-14`，不补造时间。日期时间须带时区，保存为 UTC、六位小数、`Z` 结尾的 ISO 8601 文本；股票/指数样例固定为 `2026-01-15T07:00:00.000000Z`。刷新不会把样例数据时间改成当前时间。真实适配器的三类数据均保留中国市场源日期，见下节。
+日期必须是 `YYYY-MM-DD`，基金样例固定为 `2026-01-14`，不补造时间。日期时间须带时区，保存为 UTC、六位小数、`Z` 结尾的 ISO 8601 文本；股票/指数样例固定为 `2026-01-15T07:00:00.000000Z`。刷新不会把样例数据时间改成当前时间。真实适配器的证券与贵金属数据均保留中国市场源日期，见下节。
 
 ### AKShare 真实适配
 
-保留 `AkShareProvider` 与 `REAL_ASSETS`，来源 ID `akshare-real-daily-v1`、模拟标记 False：
+`AkShareProvider` 的目录为 `REAL_CATALOG_ASSETS`（`REAL_ASSETS` 加两项贵金属），来源 ID `akshare-real-daily-v1`、模拟标记 False：
 
 | 完整 ID | 指标 | 单位 / 币种 | 上游及语义 |
 | --- | --- | --- | --- |
 | cn:stock:SHA:600519 | price | currency_per_share / CNY | 东方财富，贵州茅台不复权日线收盘价 |
 | cn:index:SHS:000001 | index_level | points / NULL | 新浪，上证指数日线收盘点位 |
 | cn:fund:OEF:001186 | nav | currency_per_unit / CNY | 天天基金/东方财富，正式单位净值 |
+| cn:commodity:SGE:AU9999 | spot_price | cny_per_gram / CNY | 上海黄金交易所 Au99.99 历史日线收盘 |
+| cn:commodity:SGE:AGTD | spot_price | cny_per_kg / CNY | 上海黄金交易所 Ag(T+D) 延期交收合约历史日线收盘 |
 
 不按短代码猜测资产。`provider_for_id()` 为唯一选择映射；环境变量 MD_PROVIDER_ID 由 Config 在应用创建时读取，默认 mock，未知 ID 报错；`from_app()` 使用应用配置，直接 `MDService()` 使用当前环境。显式 provider 注入优先，clock 注入同时用于真实适配器的市场日期计算。目录是实例方法 `service.list_assets()`，增加 provider_id/is_simulated 元数据，API、CLI 与缓存使用同一实例配置。
 
-股票请求以中国 UTC+8 日期计算最近 45 个自然日窗口；15:00 前截止前一天，15:00 起允许当天。指数同样排除当日未完成 K 线。基金使用已公布源日期，允许延迟。校验每行日期与数值，按最大合格日期选择，不依赖排序；未来日期、非法日期、同日冲突值、缺列、空表均失败，不跳过坏数据伪装成功。接口返回历史表仅在内存中挑最新项，不落历史库；超出股票窗口无数据则失败，不隐式扩大请求。
+股票请求以中国 UTC+8 日期计算最近 45 个自然日窗口；15:00 前截止前一天，15:00 起允许当天。指数与股票相同。两项贵金属按北京时间 15:30 截止，读取 date 与 close，夜盘不推算下一交易日。基金使用已公布源日期，允许延迟。贵金属通过 AKShare `spot_hist_sge(symbol=...)` 读取上海黄金交易所历史表：Au99.99 按 CNY/克，Ag(T+D) 按 CNY/千克；Ag(T+D) 是延期交收合约，不代表所有现货白银报价。校验每行日期与数值，按最大合格日期选择，不依赖排序；未来日期、非法日期、同日冲突值、缺列、空表均失败，不跳过坏数据伪装成功。接口返回历史表仅在内存中挑最新项，不落历史库；超出股票窗口无数据则失败，不隐式扩大请求。
 
 适配器边界允许上游 str/实数/Decimal，以 `Decimal(str(value))` 转换再调用原有 `decimal_text(..., places=8)`；八位内补齐尾零只是输出格式，不掩盖缺失或进行舍入。上游 float 无法恢复原始精度，超精度、布尔值、NaN/Infinity、未知值均拒绝，零合法。SP 数值规则不变。适配校验错误返回 invalid_response；导入/网络等异常返回 provider_error，均由 MDService 保留缓存。
 
-锁定 AKShare 1.20.18，三函数签名不支持 timeout 参数，使用其原生 HTTP 默认连接/读取超时 (10, 60) 秒，不全局 monkeypatch、无额外重试或自动 mock 回退。延迟导入仅发生在 fetch；列目录、只读缓存、Web 创建和首页/health 无外部请求。
+锁定 AKShare 1.20.18，原三项证券接口及新增 `spot_hist_sge` 均不在调用中传入 timeout 参数，使用其原生 HTTP 默认连接/读取超时 (10, 60) 秒，不全局 monkeypatch、无额外重试或自动 mock 回退。延迟导入仅发生在 fetch；列目录、只读缓存、Web 创建和首页/health 无外部请求。
 
 ## MD 缓存服务与并发规则
 
@@ -203,7 +207,7 @@ python -m flask --app app:create_app md-show
 
 `app/api.py` 复用 Store/MDService/ChatService/ArchiveService，不复制 SQL 或业务状态规则；接口见 [API.md](API.md)。原始消息 POST 仅接受 content，服务端固定 user；摘要/Overview 保留只读接口，生成走 T07 显式归档，不接受任意模型内容写库。档案表单映射为已有有限操作，携带编辑基于的版本，子项删除先确认、统一保存；409 时保留草稿且不自动换版本重试。候选确认继续使用原子版本校验与幂等规则。
 
-市场页 GET 只调用 read_cache，POST 才调用 refresh；完整保留缓存/刷新状态和数据时间，提供器异常的详细信息在 HTTP 层换成安全中文提示。页面和健康检查返回不依赖数据库，浏览器通过 API 接收初始化或升级指引。001–003 保持原样，当前结构版本为 4。
+市场页 GET 只调用 read_cache，POST 才调用 refresh；完整保留缓存/刷新状态和数据时间，提供器异常的详细信息在 HTTP 层换成安全中文提示。页面和健康检查返回不依赖数据库，浏览器通过 API 接收初始化或升级指引。001–004 保持原样，005 扩展贵金属目录及单位约束，当前结构版本为 5。
 
 ## T05 聊天请求与服务
 
@@ -213,7 +217,7 @@ chat_requests.id 为调用方稳定标识，全局唯一；conversation_id/user_
 
 部分唯一索引 chat_one_unfinished 保证同会话最多一个非成功请求。创建请求与用户消息同事务；明确重试复用用户消息、更新 attempt_id 和 lease_until。外部模型调用在事务外，成功后用短事务校验尝试令牌并原子插入助手消息及成功状态。失败只写固定错误 code/message，不把错误写为助手消息；回复保存失败整体回滚并记录 save_failed。相同成功请求幂等读取，不再次调用或累加消息。Store.add_message 在存在未完成聊天时拒绝其他写入，只有持本次内部令牌的助手保存可继续，旧原文接口无模型调用。
 
-T08 工具版占用期限为 max(180, (工具轮数+1)×请求超时+工具总数×75+30) 秒，默认510秒，为多轮及行情请求预留时间；注入整个替身模型的原测试路径仍为max(180,3×超时)。GET 对过期 running 仅计算 interrupted/can_retry，不改库；明确重试换新令牌，迟到旧尝试不能覆盖。重启无自动恢复或后台任务，外部可能已经处理并计费，明确重试可能再次收费。跨进程保护来自 SQLite，不依赖仅当前 Python 进程的锁；不同会话可并行。聊天不修改档案、摘要、Overview 或候选，历史仍由 CA 原文解释。
+T08 工具版占用期限为 max(180, (工具轮数+1)×请求超时+工具总数×75+30) 秒，默认510秒，为多轮及行情请求预留时间；注入整个替身模型的原测试路径仍为max(180,3×超时)。服务端确认未完成的流式生成器提前关闭时，按当前尝试令牌记录 failed/disconnected，不必等占用到期。进程崩溃或清理写入失败时保留超时恢复。GET 对过期 running 仅计算 interrupted/can_retry，不改库；明确重试换新令牌，迟到旧尝试不能覆盖。重启无自动恢复或后台任务，外部可能已经处理并计费，明确重试可能再次收费。跨进程保护来自 SQLite，不依赖仅当前 Python 进程的锁；不同会话可并行。聊天不修改档案、摘要、Overview 或候选，历史仍由 CA 原文解释。
 
 ## T07 归档工作流
 
@@ -245,7 +249,7 @@ archive_evidence.source_message_id 为主键，绑定change_id及archive_id，�
 
 ## T08 工具与存储边界
 
-结构仍为v4，没有新增表或迁移。`ChatService` 默认模型编排通过 `ChatTools.from_app(app)`，也可注入 completion(config,messages,**options) 和工具实例离线验证；原 model(messages) 注入路径继续可用。`llm.complete(...,tools=...,tool_choice=...)` 返回的 CheckResult 增加默认空tuple的 tool_calls；不传tools的连通检查/归档继续只接受有效文本。
+结构版本为v5；本轮扩展由005迁移处理。`ChatService` 默认模型编排通过 `ChatTools.from_app(app)`，也可注入 completion(config,messages,**options) 和工具实例离线验证；原 model(messages) 注入路径继续可用。`llm.complete(...,tools=...,tool_choice=...)` 返回的 CheckResult 增加默认空tuple的 tool_calls；不传tools的连通检查/归档继续只接受有效文本。
 
 ChatTools仅实现search_history、query_market、calculate_savings。历史查询在短只读连接内用json_each展开summaries.content_json的各类别数组，仅按参数化instr匹配实际文本条目，不匹配固定JSON键名；同会话/同范围只选择最新版本，正文筛选后再取有限条数，返回带来源的有限摘录，包括Overview来源集合之外的摘要。不会读取其他会话原始消息作为工具结果。行情复用当前应用MDService和已有缓存隔离、TTL及并发保护；唯一可能写入的是md_assets/md_cache。计算用Decimal局部50位精度和向上取整，金额沿用SP两位精度，不改变SP/MD原精度。SP明确来源仅支持目标target_amount和基础savings_budget，已存金额没有SP映射；币种不一致不换汇，用户假设只用于当次计算。
 

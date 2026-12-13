@@ -140,11 +140,20 @@ def redact(value, api_key):
 def _parse_response(value, api_key, *, allow_tools=False):
     try:
         choices = value["choices"]
+        if len(choices) != 1:
+            raise ValueError()
+        reason = choices[0].get("finish_reason")
+        if reason == "length":
+            raise LLMError("length", "模型输出达到长度限制，回复不完整。")
+        if reason not in ("stop", "tool_calls"):
+            raise LLMError("incomplete", "模型未正常结束，未取得完整回复。")
         message = choices[0]["message"]
         calls = message.get("tool_calls")
         if calls is None:
             calls = []
         if not isinstance(calls, list) or len(calls) > 16 or (calls and not allow_tools):
+            raise ValueError()
+        if bool(calls) != (reason == "tool_calls"):
             raise ValueError()
         ids = set()
         normalized = []
@@ -154,7 +163,8 @@ def _parse_response(value, api_key, *, allow_tools=False):
             if (call["type"] != "function" or not isinstance(call_id, str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", call_id) or call_id in ids
                     or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
-                    or not isinstance(arguments, str) or len(arguments) > 4000):
+                    or not isinstance(arguments, str) or len(arguments) > 4000
+                    or not isinstance(json.loads(arguments), dict)):
                 raise ValueError()
             ids.add(call_id)
             normalized.append({"id": redact(call_id, api_key), "type": "function",
@@ -231,6 +241,132 @@ def complete(config, messages, *, max_tokens=1024, timeout=60, client=None, tool
         if owned and client is not None:
             client.close()
 
+
+
+def stream_complete(config, messages, *, max_tokens=1024, timeout=60, client=None, tools=None, tool_choice="auto"):
+    """以增量事件返回模型文本，结束时返回与 complete 相同的 CheckResult。"""
+    from openai import APIConnectionError, APITimeoutError, APIStatusError, APIResponseValidationError
+    logging.getLogger("openai._base_client").disabled = True
+    logging.getLogger("httpx").disabled = True
+    logging.getLogger("httpcore").setLevel(logging.CRITICAL + 1)
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+        raise LLMError("config", "模型输出上限须为 1–4096 的整数。")
+    owned = client is None
+    active_stream = None
+    try:
+        client = _make_client(config, timeout) if owned else client
+
+        def safe(value):
+            if isinstance(value, str):
+                return redact(value, config.api_key)
+            if isinstance(value, list):
+                return [safe(item) for item in value]
+            if isinstance(value, dict):
+                return {key: safe(item) for key, item in value.items()}
+            return value
+
+        options = {"tools": safe(tools), "tool_choice": tool_choice} if tools else {}
+        active_stream = client.chat.completions.create(
+            model=config.model, messages=safe(messages), stream=True, stream_options={"include_usage": True},
+            max_tokens=max_tokens, extra_body={"enable_thinking": False}, **options,
+        )
+        content_parts = []
+        tool_parts = {}
+        model_name = None
+        usage = None
+        finish_reason = None
+        pending = ""
+
+        def take_safe_prefix(final=False):
+            nonlocal pending
+            cut = len(pending) if final else max(0, len(pending) - len(config.api_key) + 1)
+            if cut:
+                for match in re.finditer(re.escape(config.api_key), pending):
+                    if match.start() < cut < match.end():
+                        cut = match.start()
+                        break
+                if cut:
+                    safe_piece = redact(pending[:cut], config.api_key)
+                    pending = pending[cut:]
+                    if safe_piece:
+                        return {"type": "delta", "text": safe_piece}
+            return None
+
+        for chunk in active_stream:
+            model_name = getattr(chunk, "model", None) or model_name
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                raw_usage = chunk_usage.model_dump(mode="json", warnings=False) if hasattr(chunk_usage, "model_dump") else chunk_usage
+                usage = raw_usage
+            choices = chunk.choices
+            if choices == [] and chunk_usage is not None:
+                continue
+            if len(choices) != 1 or finish_reason is not None or getattr(choices[0], "index", 0) != 0:
+                raise LLMError("response", "流式响应顺序或分支异常。")
+            choice = choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+
+            delta = getattr(choice, "delta", None)
+            piece = getattr(delta, "content", None)
+            if piece is not None:
+                if not isinstance(piece, str):
+                    raise LLMError("response", "响应格式异常：模型文本片段无效。")
+                content_parts.append(piece)
+                pending += piece
+                safe_event = take_safe_prefix()
+                if safe_event:
+                    yield safe_event
+            for call in getattr(delta, "tool_calls", None) or []:
+                index = getattr(call, "index", None)
+                if getattr(call, "type", None) not in (None, "function"):
+                    raise ValueError()
+                if type(index) is not int or not 0 <= index < 16:
+                    raise LLMError("response", "响应格式异常：工具调用索引无效。")
+                item = tool_parts.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                call_id = getattr(call, "id", None)
+                if call_id:
+                    item["id"] += call_id
+                function = getattr(call, "function", None)
+                name = getattr(function, "name", None) if function is not None else None
+                arguments = getattr(function, "arguments", None) if function is not None else None
+                if name:
+                    item["function"]["name"] += name
+                if arguments:
+                    item["function"]["arguments"] += arguments
+        if sorted(tool_parts) != list(range(len(tool_parts))):
+            raise LLMError("response", "工具调用分片缺失。")
+        normalized_calls = [tool_parts[index] for index in sorted(tool_parts)]
+        message = {"content": "".join(content_parts), "tool_calls": normalized_calls}
+        payload = {"choices": [{"finish_reason": finish_reason, "message": message}],
+                   "model": model_name, "usage": usage}
+        result = _parse_response(payload, config.api_key, allow_tools=bool(tools))
+        final_event = take_safe_prefix(final=True)
+        if final_event:
+            yield final_event
+        yield {"type": "result", "result": result}
+    except APITimeoutError:
+        raise LLMError("timeout", "模型请求超时；服务端可能已处理并计费，请明确重试，程序不会自动重试。") from None
+    except APIStatusError as exc:
+        raise _http_error(exc.status_code) from None
+    except APIConnectionError:
+        raise LLMError("network", "模型连接失败，请检查网络、代理及证书信任；程序不会自动重试。") from None
+    except (APIResponseValidationError, ValueError, AttributeError, TypeError):
+        raise LLMError("response", "响应格式异常：未获得有效模型回复或用量。") from None
+    except LLMError:
+        raise
+    except Exception:
+        raise LLMError("internal", "模型调用未完成，敏感异常详情已隐藏；程序不会自动重试。") from None
+    finally:
+        if active_stream is not None and hasattr(active_stream, "close"):
+            try:
+                active_stream.close()
+            except Exception:
+                pass
+        if owned and client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 def check_connection(config, *, client=None):
     return complete(config, [{"role": "user", "content": CHECK_MESSAGE}],

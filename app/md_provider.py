@@ -1,7 +1,7 @@
 """有限目录与提供器；AKShare 延迟导入，所有缓存规则由 MDService 管理。"""
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from numbers import Real
 from typing import Protocol
@@ -45,6 +45,15 @@ ASSETS = (
           "DEMO001", "index_level", "points", None),
 )
 
+# 仅供离线演示：数值是虚构样例，并非真实贵金属行情。
+DEMO_METAL_ASSETS = (
+    Asset("demo:commodity:SGE:AU9999", "虚构演示黄金 Au99.99", "commodity", "DEMO_SGE",
+          "Au99.99", "spot_price", "cny_per_gram", "CNY"),
+    Asset("demo:commodity:SGE:AGTD", "虚构演示白银 Ag(T+D)", "commodity", "DEMO_SGE",
+          "Ag(T+D)", "spot_price", "cny_per_kg", "CNY"),
+)
+MOCK_ASSETS = ASSETS + DEMO_METAL_ASSETS
+
 
 class Provider(Protocol):
     provider_id: str
@@ -59,17 +68,19 @@ class Provider(Protocol):
 class MockProvider:
     provider_id = "mock-fixed-v1"
     is_simulated = True
-    assets = ASSETS
+    assets = MOCK_ASSETS
 
     def fetch(self, asset, metric):
         samples = {
-            "stock": ("123.45678901", "datetime", "2026-01-15T07:00:00Z"),
-            "fund": ("1.23456789", "date", "2026-01-14"),
-            "index": ("3456.78901234", "datetime", "2026-01-15T07:00:00Z"),
+            "demo:stock:DEMO_EXCHANGE:DEMO001": ("123.45678901", "datetime", "2026-01-15T07:00:00Z"),
+            "demo:fund:DEMO_FUNDS:DEMO001": ("1.23456789", "date", "2026-01-14"),
+            "demo:index:DEMO_EXCHANGE:DEMO001": ("3456.78901234", "datetime", "2026-01-15T07:00:00Z"),
+            "demo:commodity:SGE:AU9999": ("700.00000000", "date", "2026-01-15"),
+            "demo:commodity:SGE:AGTD": ("8500.00000000", "date", "2026-01-15"),
         }
-        if asset not in ASSETS or metric != asset.metric:
+        if asset not in self.assets or metric != asset.metric:
             raise ValueError("模拟提供器不支持该资产或指标")
-        value, kind, source_time = samples[asset.asset_type]
+        value, kind, source_time = samples[asset.asset_id]
         return {
             "asset_id": asset.asset_id, "metric": metric, "value": value,
             "currency": asset.currency, "unit": asset.unit,
@@ -87,11 +98,20 @@ REAL_ASSETS = (
           "001186", "nav", "currency_per_unit", "CNY"),
 )
 
+# SGE 历史日线：黄金 Au99.99 报价为 CNY/克；白银 Ag(T+D) 为延期交收合约，CNY/千克。
+PRECIOUS_METAL_ASSETS = (
+    Asset("cn:commodity:SGE:AU9999", "上海黄金交易所黄金 Au99.99", "commodity", "SGE",
+          "Au99.99", "spot_price", "cny_per_gram", "CNY"),
+    Asset("cn:commodity:SGE:AGTD", "上海黄金交易所白银 Ag(T+D)（延期合约）", "commodity", "SGE",
+          "Ag(T+D)", "spot_price", "cny_per_kg", "CNY"),
+)
+REAL_CATALOG_ASSETS = REAL_ASSETS + PRECIOUS_METAL_ASSETS
+
 
 class AkShareProvider:
     provider_id = "akshare-real-daily-v1"
     is_simulated = False
-    assets = REAL_ASSETS
+    assets = REAL_CATALOG_ASSETS
 
     def __init__(self, *, clock=utc_now):
         self.clock = clock
@@ -103,10 +123,11 @@ class AkShareProvider:
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             raise ValidationError("市场日期时钟必须包含时区")
         local = now.astimezone(CHINA)
-        # 日线接口盘中可能含当日未完成的 K 线，15:00 前只选此前日期。
-        close_day = local.date() if local.hour >= 15 else local.date() - timedelta(days=1)
+        # 按日间收盘时间筛选源日期，夜盘不推算下一交易日。
+        cutoff = time(15, 30) if asset.asset_type == "commodity" else time(15)
+        close_day = local.date() if local.time() >= cutoff else local.date() - timedelta(days=1)
         import akshare as ak
-        # 1.20.18 三个函数均无 timeout 参数，使用其原生 HTTP 默认 (10, 60) 秒。
+        # 1.20.18 使用的 AKShare 函数均无 timeout 参数，沿用其原生 HTTP 默认 (10, 60) 秒。
         # 不修改全局网络库/配置，不额外重试，不失败回退 mock。
         if asset.asset_type == "stock" and metric == "price":
             frame = ak.stock_zh_a_hist(symbol=asset.code, period="daily",
@@ -119,6 +140,11 @@ class AkShareProvider:
         elif asset.asset_type == "fund" and metric == "nav":
             frame = ak.fund_open_fund_info_em(symbol=asset.code, indicator="单位净值走势")
             value, day = latest_daily(frame, "净值日期", "单位净值", local.date(), local.date())
+        elif asset.asset_type == "commodity" and metric == "spot_price":
+            frame = ak.spot_hist_sge(symbol=asset.code)
+            value, day = latest_daily(frame, "date", "close", local.date(), close_day)
+        else:
+            raise ValidationError("真实提供器不支持该资产或指标")
         return {
             "asset_id": asset.asset_id, "metric": metric,
             "value": value,

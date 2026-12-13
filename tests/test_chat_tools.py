@@ -16,7 +16,7 @@ from app.chat import ChatService
 from app.chat_tools import ChatTools
 from app.demo import budget, summary
 from app.md import MDService
-from app.md_provider import ASSETS, MockProvider
+from app.md_provider import ASSETS, DEMO_METAL_ASSETS, MockProvider
 from app.storage import Store
 from test_archive import completion as archive_completion
 from test_storage import StorageCase
@@ -95,6 +95,20 @@ class ChatToolTests(StorageCase):
         args['saved'] = amount(None, None, 'sp_savings_budget')
         self.assertFalse(self.tool_result('calculate_savings', args)['ok'])
 
+    def test_market_tool_returns_gold_and_silver_with_explicit_distinct_units(self):
+        gold, silver = DEMO_METAL_ASSETS
+        gold_result = self.tool_result("query_market", {"asset_id": gold.asset_id, "metric": "spot_price"})
+        silver_result = self.tool_result("query_market", {"asset_id": silver.asset_id, "metric": "spot_price"})
+        self.assertTrue(gold_result["ok"])
+        self.assertTrue(silver_result["ok"])
+        self.assertEqual(gold_result["display_unit"], "CNY/克")
+        self.assertEqual(silver_result["display_unit"], "CNY/千克")
+        self.assertTrue(gold_result["data"]["is_simulated"])
+        self.assertTrue(silver_result["data"]["is_simulated"])
+        self.assertIn("不是实时价", gold_result["notice"])
+        self.assertIn("Ag(T+D)", silver_result["notice"])
+        self.assertIn("不能直接比较名义价格", silver_result["notice"])
+
     def test_strict_contract_unknown_tool_invalid_amounts_extra_fields_and_no_match(self):
         self.assertEqual(self.tool_result('execute_sql', {})['error']['code'], 'unknown_tool')
         invalid = [None, [], '{"keyword":"x","keyword":"y","limit":2}', '{"keyword":NaN,"limit":2}', 'x'*4001]
@@ -153,6 +167,20 @@ class ChatToolTests(StorageCase):
         for keyword in ('confirmed', '换行\n与引号"', '%_'):
             result = self.tool_result('search_history', {'keyword':keyword, 'limit':1})
             self.assertEqual([r['id'] for r in result['records']], [saved['id']])
+
+    def test_stream_unavailable_savings_suppresses_unverified_preview_and_saved_guess(self):
+        completion = Mock(side_effect=[
+            calls(tool_call("calculate_savings", scenario(monthly="0"))),
+            answer("猜测要12个月"),
+        ])
+        service = ChatService(self.database, completion=completion)
+        events = list(service.stream(self.session["id"], "每月没有存入，需要多久？", "zero"))
+        self.assertEqual(events[0], {"type": "tool", "message": "正在计算储蓄目标"})
+        preview = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertNotIn("12个月", preview)
+        self.assertIn("月存入为零", preview)
+        self.assertEqual(preview, events[-1]["turn"]["assistant_message"]["content"])
+        self.assertEqual(events[-1]["turn"]["usage"], {"total_tokens": 15})
 
     def test_http_savings_unavailable_replaces_model_guess_and_replays_saved_reason(self):
         mismatch = scenario(); mismatch['saved']['currency'] = 'USD'
@@ -403,6 +431,17 @@ class ChatToolTests(StorageCase):
         missing=tools.execute('query_market',json.dumps({'asset_id':ASSETS[0].asset_id,'metric':'price'}))
         self.assertFalse(missing['ok']); self.assertIsNone(missing['data'])
 
+    def test_chat_market_catalog_exposes_gold_and_silver_with_distinct_units(self):
+        schemas = self.tools.schemas()
+        market_schema = next(item["function"] for item in schemas if item["function"]["name"] == "query_market")
+        self.assertIn("spot_price", market_schema["parameters"]["properties"]["metric"]["enum"])
+        for asset, unit in zip(DEMO_METAL_ASSETS, ("CNY/克", "CNY/千克")):
+            result = self.tools.execute("query_market", json.dumps({"asset_id": asset.asset_id, "metric": "spot_price"}))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["display_unit"], unit)
+            self.assertTrue(result["data"]["is_simulated"])
+            self.assertIn("非实时", result["notice"])
+
     def test_md_result_metadata_reaches_model_and_app_provider_is_used(self):
         for provider_id,asset_id,metric in [('mock-fixed-v1',ASSETS[0].asset_id,'price'),('akshare-real-daily-v1','cn:index:SHS:000001','index_level')]:
             self.app.config['MD_PROVIDER_ID']=provider_id
@@ -531,7 +570,7 @@ class ToolSDKTests(StorageCase):
                 self.assertEqual(body['messages'][-2]['tool_calls'][0]['id'],'call-1')
                 self.assertNotIn(key,request.content.decode())
                 message={'role':'assistant','content':'完成'+key}
-            return httpx.Response(200,json={'choices':[{'message':message}],'model':'qwen-plus','usage':{'total_tokens':4}})
+            return httpx.Response(200,json={'choices':[{'finish_reason':'tool_calls' if message.get('tool_calls') else 'stop','message':message}],'model':'qwen-plus','usage':{'total_tokens':4}})
         config=llm.LLMConfig('https://unit.test/compatible-mode/v1','qwen-plus',key)
         client=OpenAI(api_key=key,base_url=config.base_url,max_retries=0,
                       http_client=DefaultHttpxClient(transport=httpx.MockTransport(handle),follow_redirects=False))
@@ -548,5 +587,5 @@ class ToolSDKTests(StorageCase):
         invalid=[{'id':'invalid id','type':'function','function':{'name':'search_history','arguments':'{}'}},
                  tool_call('search_history','x'*4001)]
         for call in invalid:
-            with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'message':{'tool_calls':[call]}}]},key,allow_tools=True)
-        with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'message':{'tool_calls':[tool_call('search_history',{})]}}]},key)
+            with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'finish_reason':'tool_calls','message':{'tool_calls':[call]}}]},key,allow_tools=True)
+        with self.assertRaises(llm.LLMError):llm._parse_response({'choices':[{'finish_reason':'tool_calls','message':{'tool_calls':[tool_call('search_history',{})]}}]},key)

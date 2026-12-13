@@ -1,6 +1,8 @@
 """薄 HTTP 适配层：结构校验和响应组织，业务规则留在已有服务。"""
 
-from flask import Blueprint, current_app, jsonify, request
+import json
+
+from flask import Blueprint, Response, current_app, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from .errors import (
@@ -130,6 +132,29 @@ def chat_send(conversation_id):
 def chat_retry(conversation_id, request_id):
     body()
     return response(ChatService.from_app(current_app).retry(conversation_id, request_id))
+
+
+@api.post("/conversations/<conversation_id>/chat/stream")
+def chat_stream(conversation_id):
+    value = body("content", "request_id")
+    events = ChatService.from_app(current_app).stream(conversation_id, value["content"], value["request_id"])
+
+    def generate():
+        try:
+            for event in events:
+                yield "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+        except ChatSaveError as exc:
+            payload = {"type": "error", "code": "chat_storage_failed", "message": str(exc)}
+            yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+        except Exception:
+            payload = {"type": "error", "code": "stream_failed", "message": "流式连接未完成；请重新读取会话确认原问题状态，不要直接重复发送。"}
+            yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+    result = Response(generate(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-store", "X-Accel-Buffering": "no"
+    })
+    result.call_on_close(events.close)
+    return result
 
 
 @api.get("/conversations/<conversation_id>/summaries")

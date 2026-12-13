@@ -13,7 +13,8 @@ from app.demo import seed_demo
 from app.errors import ValidationError
 from app.md import MDService
 from app.md_provider import (
-    ASSETS, REAL_ASSETS, AkShareProvider, MockProvider, source_date, upstream_decimal,
+    ASSETS, REAL_ASSETS, REAL_CATALOG_ASSETS, PRECIOUS_METAL_ASSETS,
+    AkShareProvider, MockProvider, source_date, upstream_decimal,
 )
 from test_md import sp_ca_snapshot
 from test_storage import StorageCase
@@ -46,6 +47,10 @@ def fake_ak():
             {"净值日期": "2026-10-29", "单位净值": "1.23456789"},
             {"净值日期": "2026-10-28", "单位净值": "1.23"},
         ])),
+        spot_hist_sge=Mock(side_effect=lambda symbol: Frame([
+            {"date": "2026-10-30", "close": "700.1234" if symbol == "Au99.99" else "8500.5678"},
+            {"date": "2026-10-29", "close": "699" if symbol == "Au99.99" else "8400"},
+        ])),
     )
 
 
@@ -64,11 +69,24 @@ class MarketProviderTests(StorageCase):
         self.modules.start()
         self.addCleanup(self.modules.stop)
 
+    def test_china_daily_close_boundaries_and_night_session(self):
+        for hour, minute in [(14, 59), (15, 0), (15, 29), (15, 30), (16, 0), (21, 0)]:
+            self.now = datetime(2026, 10, 30, hour - 8, minute, tzinfo=timezone.utc)
+            for asset in REAL_ASSETS[:2] + PRECIOUS_METAL_ASSETS:
+                with self.subTest(time=(hour, minute), asset=asset.code):
+                    cutoff = (15, 30) if asset.asset_type == "commodity" else (15, 0)
+                    expected = "2026-10-30" if (hour, minute) >= cutoff else "2026-10-29"
+                    self.assertEqual(self.provider.fetch(asset, asset.metric)["data_time"], expected)
+        for asset in PRECIOUS_METAL_ASSETS:
+            for hour in (4, 17):  # 北京时间周日中午及周一凌晨，无新日线。
+                self.now = datetime(2026, 11, 1, hour, tzinfo=timezone.utc)
+                self.assertEqual(self.provider.fetch(asset, asset.metric)["data_time"], "2026-10-30")
+
     def test_default_and_environment_selection_and_unknown_provider(self):
         self.assertEqual(MDService.from_app(self.app).provider_id, MockProvider.provider_id)
         with patch.dict(os.environ, {"MD_PROVIDER_ID": AkShareProvider.provider_id}):
             app = create_app({"DATABASE_PATH": self.database})
-            self.assertEqual(MDService.from_app(app).list_assets()[0]["asset_id"], REAL_ASSETS[0].asset_id)
+            self.assertEqual(MDService.from_app(app).list_assets()[0]["asset_id"], REAL_CATALOG_ASSETS[0].asset_id)
             self.assertEqual(MDService(self.database).provider_id, AkShareProvider.provider_id)
         self.assertEqual(MDService.from_app(self.app).provider_id, MockProvider.provider_id)
         for bad in ("akshrae", "", None):
@@ -84,7 +102,7 @@ class MarketProviderTests(StorageCase):
             for path in ("/", "/health", "/api/market/assets"):
                 self.assertEqual(client.get(path).status_code, 200)
             catalog = client.get("/api/market/assets").json["data"]
-            self.assertEqual([a["asset_id"] for a in catalog], [a.asset_id for a in REAL_ASSETS])
+            self.assertEqual([a["asset_id"] for a in catalog], [a.asset_id for a in REAL_CATALOG_ASSETS])
             self.assertTrue(all(a["is_simulated"] is False for a in catalog))
 
     def test_three_assets_latest_dates_units_precision_and_reconnect(self):
@@ -103,6 +121,21 @@ class MarketProviderTests(StorageCase):
         self.ak.stock_zh_a_hist.assert_called_once_with(symbol="600519", period="daily", start_date="20260916", end_date="20261031", adjust="")
         self.ak.stock_zh_index_daily.assert_called_once_with(symbol="sh000001")
         self.ak.fund_open_fund_info_em.assert_called_once_with(symbol="001186", indicator="单位净值走势")
+
+    def test_precious_metals_use_sge_history_and_distinct_quote_units(self):
+        for asset, expected, unit in zip(PRECIOUS_METAL_ASSETS,
+                                         ("700.12340000", "8500.56780000"),
+                                         ("cny_per_gram", "cny_per_kg")):
+            with self.subTest(asset=asset.code):
+                result = self.md.refresh(asset.asset_id, asset.metric)
+                row = result["data"]
+                self.assertEqual((row["value"], row["data_time"], row["data_time_kind"]),
+                                 (expected, "2026-10-30", "date"))
+                self.assertEqual((row["unit"], row["currency"]), (unit, "CNY"))
+                self.assertFalse(row["is_simulated"])
+                self.assertEqual(row["provider_id"], AkShareProvider.provider_id)
+        self.ak.spot_hist_sge.assert_any_call(symbol="Au99.99")
+        self.ak.spot_hist_sge.assert_any_call(symbol="Ag(T+D)")
 
     def test_cross_year_china_clock_and_completed_daily_bar(self):
         self.now = datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc)  # 中国 1 月 1 日 00:30
@@ -180,7 +213,7 @@ class MarketProviderTests(StorageCase):
         self.app.config["MD_PROVIDER_ID"] = AkShareProvider.provider_id
         client = self.app.test_client()
         assets = client.get("/api/market/assets").json["data"]
-        self.assertEqual([a["asset_id"] for a in assets], [a.asset_id for a in REAL_ASSETS])
+        self.assertEqual([a["asset_id"] for a in assets], [a.asset_id for a in REAL_CATALOG_ASSETS])
         query = {"asset_id": assets[0]["asset_id"], "metric": "price"}
         self.assertEqual(client.get("/api/market/cache", query_string=query).json["data"]["cache_status"], "missing")
         self.ak.stock_zh_a_hist.assert_not_called()

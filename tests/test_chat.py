@@ -7,9 +7,10 @@ import json
 import shutil
 import sqlite3
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app import db
+from app import db, llm
 from app.chat import ChatService, ChatSaveError, SYSTEM_PROMPT
 from app.demo import budget, seed_demo, summary
 from app.errors import InvalidState, NotFound, SchemaError, ValidationError
@@ -82,6 +83,21 @@ class ChatTests(StorageCase):
         self.assertIsNone(json.loads(messages[1]['content'].split('\n',1)[1])['historical_ca_overview'])
         self.assertEqual(messages[-1]['content'],'新问题')
         self.assertTrue(messages[-2]['content'].startswith('19'))
+
+    def test_prompt_supports_neutral_gold_silver_comparison_without_trade_recommendations(self):
+        self.assertIn("分别查询黄金和白银行情", SYSTEM_PROMPT)
+        self.assertIn("Au99.99与Ag(T+D)延期交收合约", SYSTEM_PROMPT)
+        self.assertIn("不得因近期上涨而建议买入/加仓", SYSTEM_PROMPT)
+        self.assertIn("不替用户决定", SYSTEM_PROMPT)
+
+    def test_configuration_error_explains_missing_local_pointer_without_exposing_secrets(self):
+        self.model.side_effect=LLMError('config','配置错误：请在项目根目录 config.local.json 设置 llm_config_file，或设置 PFC_LLM_CONFIG_FILE。')
+        failed=self.chat.send(self.session['id'],'查询黄金白银价格','req-config')
+        self.assertEqual(failed['status'],'failed')
+        self.assertIn('config.local.json',failed['error']['message'])
+        self.assertIn('README',failed['error']['message'])
+        self.assertNotIn('api_key',failed['error']['message'])
+        self.assertIsNone(failed['assistant_message'])
 
     def test_failure_persists_user_retry_reuses_it_no_fake_assistant(self):
         self.model.side_effect=LLMError('timeout','secret-never-show')
@@ -203,6 +219,160 @@ class ChatTests(StorageCase):
         self.assertEqual(result.json['data']['status'],'failed')
         self.assertNotIn('FAKE-SECRET',result.get_data(as_text=True))
         self.assertEqual(client.get(base).json['data']['turns'][0]['status'],'failed')
+
+
+    def test_close_before_read_and_late_close_do_not_block_or_overwrite(self):
+        cid = self.session["id"]
+        self.chat.stream(cid, "未开始", "early").close()
+        self.model.assert_not_called()
+        self.assertTrue(self.chat.history(cid)["turns"][0]["can_retry"])
+        with self.assertRaises(InvalidState):
+            self.chat.send(cid, "插队", "blocked")
+        cid = self.store.create_conversation("过期测试")["id"]
+        old = self.chat.stream(cid, "正在生成", "late")
+        next(old)
+        self.clock += timedelta(seconds=181)
+        saved = self.chat.retry(cid, "late")
+        old.close()
+        self.assertEqual(saved["status"], "succeeded")
+        self.assertEqual(self.chat.send(cid, "正在生成", "late"), saved)
+        self.assertEqual(len(self.store.list_messages(cid)), 2)
+
+    def test_http_disconnect_closes_sdk_releases_claim_and_allows_explicit_retry(self):
+        cid = self.session["id"]
+        config = llm.LLMConfig("https://unit.test/v1", "fake", "test-key")
+        client = Mock()
+        stream = Mock()
+        choice = SimpleNamespace(delta=SimpleNamespace(content="未完成的文本" * 10))
+        stream.__iter__ = Mock(return_value=iter([SimpleNamespace(choices=[choice])]))
+        client.chat.completions.create.return_value = stream
+        with patch("app.llm.load_config", return_value=config), patch("app.llm._make_client", return_value=client):
+            response = self.app.test_client().post(f"/api/conversations/{cid}/chat/stream",
+                json={"content": "原问题", "request_id": "disconnect"}, buffered=False)
+            self.assertIn(b'"delta"', next(iter(response.response)))
+            with db.connection(self.database, write=True):
+                pass
+            response.close()
+        stream.close.assert_called_once()
+        client.close.assert_called_once()
+        client.chat.completions.create.assert_called_once()
+        turn = self.chat.history(cid)["turns"][0]
+        self.assertEqual(turn["error"]["code"], "disconnected")
+        self.assertTrue(turn["can_retry"])
+        self.assertIsNone(turn["assistant_message"])
+        self.assertEqual(self.chat.retry(cid, "disconnect")["status"], "succeeded")
+        self.assertEqual(self.chat.send(cid, "再问", "next")["status"], "succeeded")
+        self.assertEqual([m["content"] for m in self.store.list_messages(cid)],
+                         ["原问题", answer().reply, "再问", answer().reply])
+
+    def test_invalid_sdk_endings_do_not_execute_or_save(self):
+        config = llm.LLMConfig("https://unit.test/v1", "fake", "test-key")
+        cid = self.session["id"]
+        tools = Mock()
+        tools.schemas.return_value = [{"type": "function"}]
+        service = ChatService(self.database, tools=tools)
+        for index, (reason, args) in enumerate([
+            ("length", None), (None, None), ("content_filter", None), ("broken", None),
+            ("tool_calls", '{"keyword":'), ("length", "{}"), (None, "{}"), ("stop", "{}"),
+            ("tool_calls", None),
+        ]):
+            with self.subTest(reason=reason, args=args):
+                cid = self.store.create_conversation(f"异常-{index}")["id"]
+                def chunks():
+                    calls = [] if args is None else [SimpleNamespace(index=0, id="a",
+                        function=SimpleNamespace(name="search_history", arguments=args))]
+                    delta = SimpleNamespace(content="临时内容" * 10, tool_calls=calls)
+                    yield SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=reason)])
+                    if reason == "broken":
+                        raise OSError("broken stream")
+                client = Mock()
+                client.chat.completions.create.return_value = chunks()
+                with patch("app.llm.load_config", return_value=config), patch("app.llm._make_client", return_value=client):
+                    turn = list(service.stream(cid, "保留原文", f"bad-{index}"))[-1]["turn"]
+                self.assertEqual(turn["status"], "failed")
+                self.assertIsNone(turn["assistant_message"])
+                self.assertTrue(turn["can_retry"])
+                client.chat.completions.create.assert_called_once()
+                tools.execute.assert_not_called()
+                self.assertEqual([m["role"] for m in self.store.list_messages(cid)], ["user"])
+
+    def test_stream_emits_fragments_before_final_save_and_keeps_existing_storage_contract(self):
+        long_answer = "流式测试回复。" * 30
+        self.model.return_value = answer(long_answer)
+        events = self.chat.stream(self.session["id"], "流式问题", "stream-1")
+        first = next(events)
+        self.assertEqual(first["type"], "delta")
+        # 生成期间只持久化用户原文；助手回复仅在完整结果后一次性保存。
+        self.assertEqual(len(self.store.list_messages(self.session["id"])), 1)
+        remaining = list(events)
+        deltas = [first["text"], *(item["text"] for item in remaining if item["type"] == "delta")]
+        self.assertEqual("".join(deltas), long_answer)
+        turn = next(item["turn"] for item in remaining if item["type"] == "complete")
+        self.assertEqual(turn["status"], "succeeded")
+        self.assertEqual(turn["assistant_message"]["content"], long_answer)
+        self.assertEqual([m["role"] for m in self.store.list_messages(self.session["id"])], ["user", "assistant"])
+        duplicate = list(self.chat.stream(self.session["id"], "流式问题", "stream-1"))
+        self.assertEqual([item["type"] for item in duplicate], ["complete"])
+        self.assertEqual(duplicate[0]["turn"]["assistant_message"]["id"], turn["assistant_message"]["id"])
+        self.model.assert_called_once()
+
+    def test_stream_tool_round_trip_keeps_whitelisted_tool_results_and_final_notes(self):
+        tool_call = {"id": "call_stream_1", "type": "function",
+                     "function": {"name": "search_history", "arguments": '{"keyword":"预算","limit":1}'}}
+        class FakeTools:
+            def __init__(self): self.calls = []
+            def schemas(self): return [{"type": "function"}]
+            def execute(self, name, arguments):
+                self.calls.append((name, arguments))
+                return {"ok": True, "records": []}
+        tools = FakeTools()
+        calls = []
+        def fake_stream(*args, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                yield {"type": "delta", "text": "过渡文字"}
+                yield {"type": "result", "result": CheckResult("过渡文字", "fake-model", None, (tool_call,))}
+            else:
+                yield {"type": "delta", "text": "模型回答"}
+                yield {"type": "result", "result": answer("模型回答")}
+        service = ChatService(self.database, tools=tools)
+        with patch("app.llm.load_config", return_value=object()), patch("app.llm.stream_complete", side_effect=fake_stream):
+            events = list(service.stream(self.session["id"], "查询历史", "stream-tools"))
+        final = next(item["turn"] for item in events if item["type"] == "complete")
+        self.assertEqual(final["status"], "succeeded")
+        self.assertEqual(tools.calls, [("search_history", '{"keyword":"预算","limit":1}')])
+        self.assertEqual(events[1], {"type": "tool", "message": "正在查询历史记录"})
+        self.assertEqual("".join(e["text"] for e in events[2:] if e["type"] == "delta"), final["assistant_message"]["content"])
+        self.assertIn("模型回答", final["assistant_message"]["content"])
+        self.assertIn("未找到相关历史", final["assistant_message"]["content"])
+        self.assertEqual(len(calls), 2)
+
+    def test_stream_model_failure_is_saved_and_can_use_existing_explicit_retry(self):
+        self.model.side_effect = LLMError("config", "本机配置缺失")
+        events = list(self.chat.stream(self.session["id"], "流式失败问题", "stream-fail"))
+        failed = next(item["turn"] for item in events if item["type"] == "complete")
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error"]["code"], "config")
+        self.assertIsNone(failed["assistant_message"])
+        self.model.side_effect = None
+        self.model.return_value = answer("明确重试成功")
+        retried = self.chat.retry(self.session["id"], "stream-fail")
+        self.assertEqual(retried["status"], "succeeded")
+        self.assertEqual(retried["assistant_message"]["content"], "明确重试成功")
+
+    def test_stream_http_endpoint_uses_sse_and_preserves_json_chat_endpoint(self):
+        client = self.app.test_client()
+        base = "/api/conversations/" + self.session["id"]
+        with patch.object(ChatService, "from_app", return_value=self.chat):
+            result = client.post(base + "/chat/stream", json={"content": "HTTP流式问题", "request_id": "http-stream"}, buffered=True)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.mimetype, "text/event-stream")
+        body = result.get_data(as_text=True)
+        self.assertIn('"type":"delta"', body)
+        self.assertIn('"type":"complete"', body)
+        self.assertIn('"status":"succeeded"', body)
+        self.assertEqual(len(self.store.list_messages(self.session["id"])), 2)
+        self.assertEqual(client.post(base + "/chat/stream", json={"content": "x", "request_id": "bad", "extra": True}).status_code, 400)
 
 
 class ChatMigrationTests(StorageCase):

@@ -17,7 +17,7 @@ from app.config import Config
 from app.demo import seed_demo
 from app.errors import InitializationRequired, SchemaError, ValidationError
 from app.md import MDService, UnsupportedAsset
-from app.md_provider import ASSETS, MockProvider
+from app.md_provider import ASSETS, DEMO_METAL_ASSETS, MockProvider
 from test_storage import StorageCase
 
 STOCK, FUND, INDEX = ASSETS
@@ -61,6 +61,52 @@ class MDMigrationTests(StorageCase):
         with patch.object(db, "MIGRATIONS_DIR", old):
             seed_demo(self.database)
         return old
+
+    def test_v4_market_upgrade_preserves_existing_cache_and_accepts_commodity_assets(self):
+        old = self.root / "v4-migrations"
+        old.mkdir()
+        for name in ("001_initial.sql", "002_market_data.sql", "003_chat_requests.sql", "004_archive_workflow.sql"):
+            shutil.copy2(db.MIGRATIONS_DIR / name, old / name)
+        db.initialize(self.database, self.backups, migrations_dir=old)
+        # 在真实 v4 结构上构造带聊天、归档证据和 SP/CA 的非空升级样本。
+        from app.archive import ArchiveService
+        from app.chat import ChatService
+        from app.llm import CheckResult
+        from test_archive import completion
+        with patch.object(db, "migration_files", return_value=db.migration_files(old)):
+            seed_demo(self.database)
+            cid = self.store.create_conversation("迁移验收")["id"]
+            chat = ChatService(self.database, model=lambda _: CheckResult("请确认", "fake", None))
+            chat.send(cid, "把每月投资预算改为900，因为日常支出减少了", "upgrade")
+            archive = ArchiveService(self.database, model=lambda batch: completion(batch, candidate=True))
+            self.assertEqual(archive.generate(cid)["candidate_count"], 1)
+        quote = (STOCK.asset_id, "price", "mock-fixed-v1", 1, "123.45000000", "CNY",
+                 "currency_per_share", "datetime", "2026-01-15T07:00:00Z",
+                 "2026-10-26T00:00:00.000000Z", "2026-10-26T00:05:00.000000Z", 1)
+        with closing(sqlite3.connect(self.database)) as conn:
+            conn.execute("INSERT INTO md_assets VALUES (?,?,?,?,?)",
+                         (STOCK.asset_id, "虚构演示股票 DEMO001", "stock", "DEMO_EXCHANGE", "DEMO001"))
+            conn.execute("INSERT INTO md_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", quote)
+            conn.commit()
+        def snapshot(path):
+            tables = SP_CA_TABLES + ("chat_requests", "archive_requests", "archive_evidence", "md_assets", "md_cache")
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertFalse(conn.execute("PRAGMA foreign_key_check").fetchall())
+                return {table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in tables}
+
+        before = snapshot(self.database)
+        result = self.initialize()
+        self.assertEqual(result["version"], 5)
+        self.assertEqual(snapshot(result["backup"]), before)
+        self.assertEqual(snapshot(self.database), before)
+        with db.connection(self.database) as conn:
+            preserved = conn.execute("SELECT value, unit FROM md_cache WHERE asset_id=?", (STOCK.asset_id,)).fetchone()
+            self.assertEqual(tuple(preserved), ("123.45000000", "currency_per_share"))
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        metals = MDService(self.database)
+        for asset in DEMO_METAL_ASSETS:
+            self.assertEqual(metals.refresh(asset.asset_id, asset.metric)["refresh_status"], "updated")
 
     def test_real_v1_to_current_upgrade_preserves_all_sp_ca_and_has_valid_backup(self):
         self.old_database()
@@ -110,7 +156,7 @@ class MDMigrationTests(StorageCase):
             app = create_app({"DATABASE_PATH": self.database})
             self.assertEqual(app.test_client().get("/").status_code, 200)
             self.assertEqual(app.test_client().get("/health").json, {"status": "ok"})
-            self.assertEqual(len(MDService(self.database).list_assets()), 3)
+            self.assertEqual(len(MDService(self.database).list_assets()), 5)
         for command in ("md-show", "md-refresh"):
             result = self.app.test_cli_runner().invoke(args=[command])
             self.assertNotEqual(result.exit_code, 0)
@@ -125,6 +171,18 @@ class MDCacheTests(StorageCase):
         self.clock = Clock()
         self.provider = CountingProvider()
         self.md = MDService(self.database, provider=self.provider, clock=self.clock)
+
+    def test_mock_precious_metals_are_explicitly_simulated_and_have_correct_units(self):
+        for asset, expected, unit in zip(DEMO_METAL_ASSETS,
+                                         ("700.00000000", "8500.00000000"),
+                                         ("cny_per_gram", "cny_per_kg")):
+            result = self.md.refresh(asset.asset_id, asset.metric)
+            row = result["data"]
+            self.assertEqual(row["value"], expected)
+            self.assertEqual(row["unit"], unit)
+            self.assertEqual(row["currency"], "CNY")
+            self.assertTrue(row["is_simulated"])
+            self.assertEqual(row["data_time"], "2026-01-15")
 
     def test_three_types_units_precision_fixed_source_times_and_reconnect(self):
         for asset in ASSETS:
@@ -367,7 +425,7 @@ class MDCacheTests(StorageCase):
         self.assertTrue(all(r["cache_status"] == "missing" for r in json.loads(result.output)))
         refreshed = runner.invoke(args=["md-refresh"])
         self.assertEqual(refreshed.exit_code, 0, refreshed.output)
-        self.assertEqual(len(json.loads(refreshed.output)), 3)
+        self.assertEqual(len(json.loads(refreshed.output)), 5)
         with db.connection(self.database) as conn:
             before = list(conn.iterdump())
         self.initialize()

@@ -79,7 +79,7 @@ def references(name, result):
         quote = result["data"]
         return [f"{result['asset']['display_name']}：{quote['value']} {result['display_unit']}；"
                 f"数据时间 {quote['data_time']}；来源 {quote['provider_id']}；"
-                f"{'模拟' if quote['is_simulated'] else '真实日线/正式净值'}；"
+                f"{'模拟' if quote['is_simulated'] else '真实行情/历史日线'}；"
                 f"缓存 {result['cache_status']}，刷新 {result['refresh_status']}；获取时间 {quote['fetched_at']}。"]
     return []
 
@@ -107,9 +107,9 @@ class ChatTools:
             tool("search_history", "关键词字面匹配本地历史摘要，包括Overview未收录的历史。返回归档时的事实/理由及来源，不能代表当前SP。",
                  {"keyword": {"type": "string", "minLength": 1, "maxLength": 80},
                   "limit": {"type": "integer", "minimum": 1, "maximum": 5}}, ["keyword", "limit"]),
-            tool("query_market", "仅查询当前目录，遵循缓存规则。资产不明确先询问，不猜短代码。回答必须注明来源、数据时间、模拟/过期状态；非实时行情。目录：" + json.dumps(catalog, ensure_ascii=False),
+            tool("query_market", "仅查询当前目录，遵循缓存规则。资产不明确先询问，不猜短代码。回答必须注明来源、数据时间、单位、模拟/过期状态；非实时行情。贵金属仅返回上海黄金交易所历史日线；Au99.99为CNY/克，Ag(T+D)为CNY/千克且属于延期交收合约。两者不可直接比较名义数值，不据此推荐买入或卖出。目录：" + json.dumps(catalog, ensure_ascii=False),
                  {"asset_id": {"type": "string", "enum": [a["asset_id"] for a in catalog]},
-                  "metric": {"type": "string", "enum": ["price", "nav", "index_level"]}}, ["asset_id", "metric"]),
+                  "metric": {"type": "string", "enum": ["price", "nav", "index_level", "spot_price"]}}, ["asset_id", "metric"]),
             tool("calculate_savings", "Python计算固定月存入、不计收益/通胀的储蓄目标。必须调用此工具计算月数。"
                  "每项输入用source指定user（用户明确给出的情景）、sp_goal（目标金额取已确认goal_id）、sp_savings_budget（月存入取SP储蓄预算）。"
                  "SP没有已存目标金额字段，不能把现金或投资预算当作已存款/月储蓄。缺失不猜，用user的value=null,currency=null。"
@@ -196,10 +196,16 @@ class ChatTools:
         asset = next(a for a in self.market.list_assets() if a["asset_id"] == asset_id)
         definition = asset["metrics"][0]
         unit = {"currency_per_share": f"{definition['currency']}/股",
-                "currency_per_unit": f"{definition['currency']}/份", "points": "点"}[definition["unit"]]
+                "currency_per_unit": f"{definition['currency']}/份", "points": "点",
+                "cny_per_gram": "CNY/克", "cny_per_kg": "CNY/千克"}[definition["unit"]]
+        notice = "必须注明数据时间、来源、单位和模拟/过期状态；fresh仅指缓存最近获取，绝非实时行情。"
+        if asset["asset_type"] == "commodity":
+            if result["data"]:
+                notice += ("本次为虚构模拟样例，不是交易所实际价格。" if result["data"]["is_simulated"]
+                           else "本次为真实历史日线（非模拟、非实时），来源 AKShare / 上海黄金交易所，按 data_time 报收盘价。")
+            notice += "贵金属数据为上海黄金交易所历史日线收盘口径，不是实时价；Ag(T+D)是白银延期交收合约，不设到期日，有保证金和延期补偿费收付，不等同于所有现货白银报价。黄金按元/克、白银按元/千克报价，不能直接比较名义价格。"
         return {"ok": result["data"] is not None, "asset": asset, **result,
-                "display_unit": unit,
-                "notice": "必须注明数据时间、来源、单位和模拟/过期状态；fresh仅指缓存最近获取，绝非实时行情。"}
+                "display_unit": unit, "notice": notice}
 
     def calculate_savings(self, args):
         exact_keys(args, ("target", "saved", "monthly"), "储蓄计算")

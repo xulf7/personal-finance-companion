@@ -393,7 +393,7 @@ class ArchiveMigrationTests(StorageCase):
     def test_real_v3_upgrade_valid_backup_retains_t05_and_repeat_and_copy(self):
         self.v3(); before = self.snapshot(self.database)
         upgraded = self.initialize()
-        self.assertEqual(upgraded['version'], 4)
+        self.assertEqual(upgraded['version'], len(db.migration_files()))
         self.assertEqual(self.snapshot(upgraded['backup']), before)
         after = self.snapshot(self.database)
         self.assertEqual({k:after[k] for k in before}, before)
