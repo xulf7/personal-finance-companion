@@ -175,7 +175,25 @@ class ProfileAndChangesTests(StorageCase):
         super().setUp()
         self.initialize()
 
-    def test_precise_money_quantities_unknown_and_child_versions(self):
+    @patch("app.db.now", return_value="2026-12-13T17:58:49.377650Z")
+    def test_same_timestamp_still_advances_child_version(self, clock):
+        first = self.store.edit_profile([{"op": "set_goal", "goal": {
+            "id": "demo", "name": "应急金", "target_amount": None,
+            "currency": "CNY", "target_date": None,
+        }}], expected_version=0)
+        change = [{"op": "remove_goal", "id": "demo"}]
+        second = self.store.edit_profile(change, expected_version=1)
+        self.assertEqual((first["version"], second["version"]), (1, 2))
+        self.assertEqual(first["updated_at"], clock.return_value)
+        self.assertEqual(second["updated_at"], clock.return_value)
+        self.assertEqual(second["goals"], [])
+        with self.assertRaises(VersionConflict):
+            self.store.edit_profile([{"op": "set_risk", "value": "high"}], expected_version=1)
+        self.assertEqual(self.store.get_profile(), second)
+
+    @patch("app.db.now")
+    def test_precise_money_quantities_unknown_and_child_versions(self, clock):
+        clock.return_value = "2026-01-01T00:00:00.000001Z"
         self.assertIsNone(self.store.get_profile()["cash"])
         profile = self.store.edit_profile([
             {"op": "set_finances", "currency": "CNY", "values": {
@@ -192,9 +210,13 @@ class ProfileAndChangesTests(StorageCase):
         self.assertIsNone(profile["income"])
         self.assertEqual(profile["holdings"][0]["quantity"], "0.12345678")
         self.assertEqual(profile["holdings"][0]["currency"], "USD")
+        self.assertEqual(profile["updated_at"], clock.return_value)
+        clock.return_value = "2026-01-01T00:00:00.000002Z"
         child_only = self.store.edit_profile([{"op": "remove_goal", "id": "emergency"}], expected_version=1)
         self.assertEqual(child_only["version"], 2)
-        self.assertNotEqual(profile["updated_at"], child_only["updated_at"])
+        self.assertEqual(child_only["goals"], [])
+        self.assertEqual(child_only["updated_at"], clock.return_value)
+        clock.return_value = "2026-01-01T00:00:00.000003Z"
         unchanged = self.store.edit_profile([
             {"op": "set_finances", "currency": "CNY", "values": {"cash": "0.3000"}}
         ], expected_version=2)

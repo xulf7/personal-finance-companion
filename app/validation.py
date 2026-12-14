@@ -7,7 +7,11 @@ import re
 
 from .errors import ValidationError
 
-FINANCE_FIELDS = ("income", "expenses", "cash", "debt", "savings_budget", "investment_budget")
+_FINANCE_LABELS = {
+    "income": "每月收入", "expenses": "每月支出", "cash": "当前现金", "debt": "当前负债",
+    "savings_budget": "每月储蓄预算", "investment_budget": "每月投资预算",
+}
+FINANCE_FIELDS = tuple(_FINANCE_LABELS)
 SUMMARY_FIELDS = ("facts", "decisions", "reasons", "plans", "confirmed", "todos", "unresolved")
 
 
@@ -76,6 +80,13 @@ def summary_content(value):
     return result
 
 
+def _profile_decimal(value, label, places=2):
+    try:
+        return decimal_text(value, places)
+    except ValidationError as exc:
+        raise ValidationError(f"{label}：{exc}") from exc
+
+
 def operations(value):
     if not isinstance(value, list) or not 1 <= len(value) <= 100:
         raise ValidationError("修改操作必须为 1–100 项的列表")
@@ -90,7 +101,7 @@ def operations(value):
             if not isinstance(values, dict) or not values or not set(values) <= set(FINANCE_FIELDS):
                 raise ValidationError("财务字段仅支持：" + ", ".join(FINANCE_FIELDS))
             result.append({"op": op, "currency": currency(item["currency"]),
-                           "values": {k: decimal_text(v) for k, v in values.items()}})
+                           "values": {k: _profile_decimal(v, _FINANCE_LABELS[k]) for k, v in values.items()}})
         elif op == "set_risk":
             exact_keys(item, ("op", "value"), op)
             if item["value"] is not None and item["value"] not in ("low", "medium", "high"):
@@ -109,7 +120,7 @@ def operations(value):
                     raise ValidationError("目标日期须为 YYYY-MM-DD 或 null") from exc
             result.append({"op": op, "goal": {
                 "id": identifier(goal["id"]), "name": text(goal["name"], "目标名称", 200),
-                "target_amount": decimal_text(goal["target_amount"]),
+                "target_amount": _profile_decimal(goal["target_amount"], "目标金额"),
                 "currency": currency(goal["currency"]), "target_date": target_date,
             }})
         elif op == "set_holding":
@@ -119,8 +130,8 @@ def operations(value):
             result.append({"op": op, "holding": {
                 "id": identifier(holding["id"]),
                 "asset_code": text(holding["asset_code"], "资产标识", 100),
-                "quantity": decimal_text(holding["quantity"], 8),
-                "unit_cost": decimal_text(holding["unit_cost"]), "currency": currency(holding["currency"]),
+                "quantity": _profile_decimal(holding["quantity"], "持仓数量", 8),
+                "unit_cost": _profile_decimal(holding["unit_cost"], "单位成本"), "currency": currency(holding["currency"]),
             }})
         elif op in ("remove_goal", "remove_holding"):
             exact_keys(item, ("op", "id"), op)

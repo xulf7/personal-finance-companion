@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+from decimal import Decimal
 from uuid import uuid4
 
 from . import db
@@ -58,6 +59,27 @@ class Store:
     def get_profile(self):
         with self._session() as conn:
             return self._profile(conn)
+
+    def dashboard(self):
+        """一个只读快照内取得已确认档案和待办数，金额沿用档案基础币种。"""
+        with self._session() as conn:
+            profile = self._profile(conn)
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM profile_changes WHERE status='pending'"
+            ).fetchone()[0]
+
+        balance = budget = share = None
+        if profile["currency"]:
+            if profile["income"] is not None and profile["expenses"] is not None:
+                balance = format(Decimal(profile["income"]) - Decimal(profile["expenses"]), ".2f")
+            if profile["savings_budget"] is not None and profile["investment_budget"] is not None:
+                savings = Decimal(profile["savings_budget"])
+                total = savings + Decimal(profile["investment_budget"])
+                budget = format(total, ".2f")
+                if total:
+                    share = format(savings * 100 / total, ".2f")
+        return {"profile": profile, "pending_count": pending, "monthly_balance": balance,
+                "budget_total": budget, "savings_percent": share}
 
     @staticmethod
     def _check_version(profile, expected):

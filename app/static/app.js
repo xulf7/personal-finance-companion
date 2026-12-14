@@ -8,7 +8,7 @@
   const labels = {income: "每月收入", expenses: "每月支出", cash: "当前现金", debt: "当前负债", savings_budget: "每月储蓄预算", investment_budget: "每月投资预算"};
   const riskNames = {low: "低风险", medium: "中等风险", high: "高风险"};
   const summaryNames = {facts: "重要事实", decisions: "历史决策", reasons: "原因", plans: "假设或计划", confirmed: "当时确认的状态（不等于当前档案）", todos: "待办", unresolved: "未决事项"};
-  const state = {profile: null, dirty: false, saving: false, profileRequest: 0, conversations: [], active: "", sessionRequest: 0, listRequest: 0, sending: false, archiving: false, archives: new Map(), drafts: new Map(), chatTurns: new Map(), chatRequests: new Map(), changesRequest: 0, changesBusy: false, market: new Map(), loaded: new Set()};
+  const state = {profile: null, dirty: false, saving: false, profileRequest: 0, conversations: [], active: "", sessionRequest: 0, listRequest: 0, sending: false, archiving: false, archives: new Map(), drafts: new Map(), chatTurns: new Map(), chatRequests: new Map(), changesRequest: 0, changesBusy: false, market: new Map(), chatLoaded: false};
 
   function node(tag, content, className) {
     const item = document.createElement(tag);
@@ -16,14 +16,34 @@
     if (className) item.className = className;
     return item;
   }
+  function icon(name) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const use = document.createElementNS(ns, "use");
+    use.setAttribute("href", "#i-" + name);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    svg.append(use);
+    return svg;
+  }
   function say(id, message, kind = "") {
     $(id).textContent = message;
     $(id).className = kind ? `feedback ${kind}` : "";
   }
   const nullable = (value) => value.trim() === "" ? null : value.trim();
   const shown = (value) => value === null || value === undefined ? "未填写" : String(value);
-  const time = (value) => value ? value.replace("T", " ").replace("Z", " UTC") : "—";
-  function dirty() { state.dirty = true; }
+  const time = value => value ? new Date(value).toLocaleString("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false
+  }) : "—";
+  function dirty() {
+    if (!state.dirty || !$("draft-note").textContent) {
+      $("profile-form").before($("profile-status"));
+      say("profile-status", "有未保存的修改", "warning");
+    }
+    state.dirty = true;
+    $("draft-note").textContent = "草稿尚未保存";
+  }
   function same(a, b, keys) { return b && keys.every((key) => a[key] === b[key]); }
 
   async function api(path, method = "GET", value) {
@@ -90,13 +110,13 @@
     if (kind === "goal") {
       control(grid, "name", "目标名称", value.name, "text", true);
       control(grid, "target_amount", "目标金额", value.target_amount);
-      control(grid, "currency", "目标币种", value.currency || state.profile?.currency, "currency");
+      control(grid, "currency", "目标币种", value.currency || $("profile-currency").value || state.profile?.currency, "currency");
       control(grid, "target_date", "目标日期", value.target_date, "date");
     } else {
       control(grid, "asset_code", "资产名称或代码", value.asset_code, "text", true);
       control(grid, "quantity", "持仓数量", value.quantity);
       control(grid, "unit_cost", "单位成本", value.unit_cost);
-      control(grid, "currency", "持仓币种", value.currency || state.profile?.currency, "currency");
+      control(grid, "currency", "持仓币种", value.currency || $("profile-currency").value || state.profile?.currency, "currency");
     }
     const remove = node("button", kind === "goal" ? "删除此目标" : "删除此持仓", "danger secondary");
     remove.type = "button";
@@ -114,9 +134,12 @@
   function installProfile(profile) {
     state.profile = profile;
     state.dirty = false;
+    $("draft-note").textContent = "";
+    $("profile-save").disabled = false;
     for (const field of finance) $(field).value = profile[field] ?? "";
     currencyOptions($("profile-currency"), profile.currency, true);
     $("profile-currency").disabled = Boolean(profile.currency);
+    showCurrency();
     $("profile-risk").value = profile.risk_preference ?? "";
     $("profile-version").textContent = `档案版本 ${profile.version} · 更新于 ${time(profile.updated_at)}`;
     $("goals").replaceChildren(); $("holdings").replaceChildren();
@@ -127,24 +150,31 @@
   }
   async function loadProfile(preserveDirty = true) {
     const ticket = ++state.profileRequest;
+    $("profile-form").before($("profile-status"));
     say("profile-status", "正在读取档案…");
-    if (!preserveDirty) $("profile-fields").disabled = true;
+    if (!preserveDirty) $("profile-fields").disabled = $("profile-save").disabled = true;
     try {
       const profile = await api("/profile");
       if (ticket !== state.profileRequest) return;
       if (preserveDirty && state.dirty) {
         $("profile-version").textContent = `当前服务器版本 ${profile.version}；草稿仍基于版本 ${state.profile.version}`;
         say("profile-status", "最新档案已读取，未覆盖你的草稿。请点击重新读取档案，核对后再保存。", "warning");
-      } else { installProfile(profile); say("profile-status", "档案已读取。", "success"); }
+      } else { installProfile(profile); say("profile-status", ""); }
     } catch (error) { if (ticket === state.profileRequest) say("profile-status", error.message, "error"); }
-    finally { if (ticket === state.profileRequest && state.profile) $("profile-fields").disabled = false; }
+    finally { if (ticket === state.profileRequest && state.profile && !state.saving) $("profile-fields").disabled = $("profile-save").disabled = false; }
+  }
+  // 已保存的基础金额固定两位小数。只补齐比较时省略的零，提交仍用原始文本。
+  function sameAmount(input, saved) {
+    if (input === saved) return true;
+    if (input === null || !/^\d+(?:\.\d)?$/.test(input)) return false;
+    return (input.includes(".") ? input + "0" : input + ".00") === saved;
   }
   function profileChanges() {
     const profile = state.profile;
     const changes = [];
     const values = Object.fromEntries(finance.map((key) => [key, nullable($(key).value)]));
     const currency = $("profile-currency").value;
-    if (currency !== (profile.currency ?? "") || finance.some((key) => values[key] !== profile[key])) {
+    if (currency !== (profile.currency ?? "") || finance.some((key) => !sameAmount(values[key], profile[key]))) {
       if (!currency) throw new Error("请先选择基础财务币种。输入已保留。");
       changes.push({op: "set_finances", currency, values});
     }
@@ -164,6 +194,11 @@
     }
     return changes;
   }
+  function showCurrency() {
+    const unit = $("profile-currency").value;
+    for (const label of document.querySelectorAll(".finance-unit")) label.textContent = unit;
+  }
+  $("profile-currency").addEventListener("change", showCurrency);
   $("profile-form").addEventListener("input", dirty);
   $("profile-form").addEventListener("change", dirty);
   $("goal-add").addEventListener("click", () => { addRow("goal").querySelector("input").focus(); dirty(); });
@@ -175,20 +210,40 @@
   $("profile-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (state.saving || !state.profile) return;
+    const footer = $("profile-footer");
+    const status = $("profile-status");
+    const bottom = footer.contains(event.submitter);
+    if (bottom) footer.prepend(status);
+    else $("profile-form").before(status);
+    const report = (message, kind) => {
+      $("draft-note").textContent = "";
+      say("profile-status", message, kind);
+      if (!$("panel-profile").hidden) (bottom ? footer : status).scrollIntoView({block: "nearest"});
+    };
     let changes;
-    try { changes = profileChanges(); } catch (error) { say("profile-status", error.message, "error"); return; }
-    if (!changes.length) { say("profile-status", "没有需要保存的修改。"); return; }
+    try { changes = profileChanges(); } catch (error) { report(error.message, "error"); return; }
+    if (!changes.length) {
+      state.dirty = false;
+      report("没有需要保存的修改。");
+      return;
+    }
     state.saving = true;
+    ++state.profileRequest;
+    $("profile-save").disabled = true;
     $("profile-fields").disabled = true; $("profile-reload").disabled = true;
-    say("profile-status", "正在保存…");
+    report("正在保存…");
     try {
       const profile = await api("/profile", "PATCH", {expected_version: state.profile.version, changes});
       ++state.profileRequest;
       installProfile(profile);
-      say("profile-status", `保存成功，当前档案版本 ${profile.version}。`, "success");
+      loadDashboard();
+      if (!$("panel-changes").hidden) loadChanges();
+      report(`保存成功，当前档案版本 ${profile.version}。`, "success");
     } catch (error) {
-      say("profile-status", error.status === 409 ? "档案已发生变化，输入已保留。请重新读取最新档案后核对，不会自动重试。" : error.message, "error");
-    } finally { state.saving = false; $("profile-fields").disabled = false; $("profile-reload").disabled = false; }
+      report(error.status === 409
+        ? "档案版本冲突，草稿已保留。请先复制需要保留的内容，再点击顶部「重新读取档案」，核对后重新填写并保存。"
+        : error.message, "error");
+    } finally { state.saving = false; $("profile-save").disabled = false; $("profile-fields").disabled = false; $("profile-reload").disabled = false; }
   });
 
   function drawSummary(container, content) {
@@ -200,18 +255,26 @@
       container.append(list);
     }
   }
+  let overviewTicket = 0;
   async function loadOverview() {
+    const ticket = ++overviewTicket;
     try {
       const overview = await api("/overview");
+      if (ticket !== overviewTicket) return;
       $("overview").replaceChildren();
       if (!overview) { $("overview").append(node("p", "暂无历史决策概览。", "empty")); return; }
       $("overview").append(node("p", `概览第 ${overview.version} 版 · ${time(overview.created_at)} · 依据 ${overview.summary_ids.length} 份历史摘要`));
       drawSummary($("overview"), overview.content);
-    } catch (error) { $("overview").replaceChildren(node("p", error.message, "feedback error")); }
+    } catch (error) { if (ticket === overviewTicket) $("overview").replaceChildren(node("p", error.message, "feedback error")); }
   }
-  async function loadSession(conversationId) {
+  const messagesBox = $("messages");
+  const nearEnd = () => messagesBox.scrollHeight - messagesBox.clientHeight - messagesBox.scrollTop < 64;
+  const scrollEnd = () => { messagesBox.scrollTop = messagesBox.scrollHeight; };
+  async function loadSession(conversationId, keepPosition = false) {
+    const position = keepPosition && !nearEnd() ? messagesBox.scrollTop : null;
+    $("message-send").disabled = true;
     const ticket = ++state.sessionRequest;
-    $("messages").replaceChildren(node("p", "正在读取消息…", "empty"));
+    if (!keepPosition) messagesBox.replaceChildren(node("p", "正在读取消息…", "empty"));
     $("summaries").replaceChildren();
     $("archive-generate").disabled = true;
     say("archive-status", "正在检查可归档范围…");
@@ -228,8 +291,8 @@
       const previousArchive = latestArchive ? `已归档 #${latestArchive.first_sequence}–#${latestArchive.last_sequence}，摘要第 ${latestArchive.summary.version} 版，新建 ${latestArchive.candidate_count} 个待确认项（来源及当前状态见待确认变更页）。` : "";
       const archiveButton = $("archive-generate");
       archiveButton.textContent = pendingArchive?.can_retry ? "重试归档（可能计费）" : "生成归档摘要";
-      archiveButton.disabled = state.archiving || !(pendingArchive?.can_retry || archive.can_archive);
-      say("archive-status", state.archiving ? "正在归档，请勿重复点击；可继续查看会话。" : pendingArchive ? `${previousArchive} ${pendingArchive.error?.message || `正在归档 #${pendingArchive.first_sequence}–#${pendingArchive.last_sequence}；可重新读取状态，服务中断后 ${time(pendingArchive.lease_until)} 起可明确重试。`}` : `${previousArchive} ${archive.next_range ? `下次范围 #${archive.next_range.first_sequence}–#${archive.next_range.last_sequence}。` : ""} ${archive.notice}`, pendingArchive?.error ? "error" : latestArchive ? "success" : "");
+      archiveButton.disabled = state.sending === conversationId || state.archiving || !(pendingArchive?.can_retry || archive.can_archive);
+      say("archive-status", state.archiving ? (state.archiving === conversationId ? "正在归档，请勿重复点击。" : "其他会话正在归档，请稍后再试。") : pendingArchive ? `${previousArchive} ${pendingArchive.error?.message || `正在归档 #${pendingArchive.first_sequence}–#${pendingArchive.last_sequence}；可重新读取状态，服务中断后 ${time(pendingArchive.lease_until)} 起可明确重试。`}` : `${previousArchive} ${archive.next_range ? `下次范围 #${archive.next_range.first_sequence}–#${archive.next_range.last_sequence}。` : ""} ${archive.notice}`, pendingArchive?.error ? "error" : latestArchive ? "success" : "");
       state.chatTurns.set(conversationId, turns);
       const unfinished = turns.find((turn) => turn.status !== "succeeded");
       const turnFor = new Map(turns.map((turn) => [turn.user_message.id, turn]));
@@ -243,7 +306,8 @@
       if (!messages.length) $("messages").append(node("p", "当前会话还没有消息。", "empty"));
       for (const message of messages) {
         const row = node("article", undefined, `message message-${message.role}`);
-        row.append(node("p", `#${message.sequence} · ${{user: "用户", assistant: "助手", system: "系统（历史记录）", tool: "工具（历史记录）"}[message.role]} · ${time(message.created_at)}`, "meta"), node("p", message.content, "preserve-text"));
+        const role = {user: "我", assistant: "AI 助手", system: "系统（历史记录）", tool: "工具（历史记录）"}[message.role];
+        row.append(node("p", role + " · " + time(message.created_at), "meta"), node("p", message.content, "preserve-text"));
         const turn = turnFor.get(message.id);
         if (turn?.status === "running") row.append(node("p", `正在等待模型回复；可重新读取会话。若服务中断，${time(turn.lease_until)} 后可明确重试。`, "feedback warning"));
         if (turn?.error) row.append(node("p", `尚无已保存的助手回复：${turn.error.message}`, "feedback error"));
@@ -255,9 +319,21 @@
         }
         if (message.role === "assistant") {
           const source = turns.find((item) => item.assistant_message?.id === message.id);
-          if (source) row.append(node("p", `模型：${source.model || "响应未提供"} · Token：${source.usage ? Object.entries(source.usage).map(([k, v]) => `${k}=${v}`).join("，") : "响应未提供，不估算"}`, "meta"));
+          if (source) {
+            const info = node("details");
+            info.append(node("summary", "回复信息"), node("p", `模型：${source.model || "响应未提供"} · Token：${source.usage ? Object.entries(source.usage).map(([k, v]) => `${k}=${v}`).join("，") : "响应未提供，不估算"}`, "meta"));
+            row.append(info);
+          }
         }
         $("messages").append(row);
+      }
+      if (state.preview?.id === conversationId && !turns.some(t => t.id === state.preview.requestId && t.status === "succeeded")) {
+        // 切回正在生成的会话时，重新接上同一预览节点，不重复显示用户原文。
+        if (!turns.some(turn => turn.id === state.preview.requestId)) {
+          messagesBox.querySelector(".empty")?.remove();
+          messagesBox.append(state.preview.userRow);
+        }
+        messagesBox.append(state.preview.assistantRow);
       }
       if (!summaries.length) $("summaries").append(node("p", "暂无摘要。完整轮次可点击生成归档摘要；普通发送不会自动归档。", "empty"));
       for (const summary of summaries) {
@@ -268,16 +344,23 @@
       }
       $("message-send").disabled = state.sending || !!unfinished;
       $("message-text").disabled = !!unfinished;
-      say("chat-status", unfinished ? "当前问题未完成，请等待或使用原问题的重试按钮；原文已保存。" : `已读取 ${messages.length} 条消息。发送问题会调用模型。`, unfinished ? "warning" : "success");
+      say("chat-status", unfinished ? "当前问题未完成，请等待或使用原问题的重试按钮；原文已保存。" : state.sending && state.sending !== conversationId ? "其他会话正在生成，完成后即可发送。" : "", unfinished ? "warning" : "success");
+      if ($("panel-chat").hidden) state.pendingScroll = position ?? "end";
+      else if (position === null) scrollEnd();
+      else messagesBox.scrollTop = position;
     } catch (error) { if (ticket === state.sessionRequest && conversationId === state.active) { $("messages").replaceChildren(); say("chat-status", error.message, "error"); say("archive-status", `无法读取归档状态：${error.message}`, "error"); } }
   }
   function selectConversation(id) {
     if (state.active) state.drafts.set(state.active, $("message-text").value);
     state.active = id;
+    say("archive-result", "");
+    say("app-status", "");
+    $("conversation-name").textContent = state.conversations.find(c => c.id === id)?.title || "AI 助手";
+    for (const button of $("sessions").children) button.setAttribute("aria-pressed", String(button.dataset.id === id));
     $("conversation-select").value = id;
     $("message-text").value = state.drafts.get(id) || "";
     $("message-text").disabled = !id;
-    $("message-send").disabled = !id || state.sending;
+    $("message-send").disabled = true;
     return loadSession(id);
   }
   async function loadConversations(preferred) {
@@ -286,10 +369,19 @@
     try {
       const conversations = await api("/conversations");
       if (ticket !== state.listRequest) return;
+      state.chatLoaded = true;
       state.conversations = conversations;
       const select = $("conversation-select"); select.replaceChildren();
       conversations.forEach((value) => select.append(new Option(value.title, value.id)));
       select.disabled = !conversations.length;
+      $("sessions").replaceChildren();
+      for (const value of conversations) {
+        const button = node("button");
+        button.dataset.id = value.id;
+        button.append(icon("chat"), node("span", value.title));
+        button.addEventListener("click", () => selectConversation(value.id));
+        $("sessions").append(button);
+      }
       const selected = preferred || state.active;
       await selectConversation(conversations.some((c) => c.id === selected) ? selected : (conversations[0]?.id || ""));
       await loadOverview();
@@ -297,9 +389,15 @@
   }
   $("conversation-select").addEventListener("change", (event) => selectConversation(event.target.value));
   $("chat-reload").addEventListener("click", () => loadConversations());
+  $("new-session").addEventListener("click", () => {
+    say("create-error", "");
+    $("create-session").showModal();
+    $("conversation-title").focus();
+  });
+  $("memory").addEventListener("click", () => $("archive-dialog").showModal());
   $("conversation-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const button = event.target.querySelector("button");
+    const button = event.target.querySelector("button[type=submit]");
     if (button.disabled) return;
     const title = $("conversation-title").value;
     button.disabled = true;
@@ -307,7 +405,9 @@
       const created = await api("/conversations", "POST", {title});
       if ($("conversation-title").value === title) $("conversation-title").value = "";
       await loadConversations(created.id);
-    } catch (error) { say("chat-status", error.message, "error"); }
+      $("create-session").close();
+      $("message-text").focus();
+    } catch (error) { say("create-error", error.message, "error"); }
     finally { button.disabled = false; }
   });
   $("message-text").addEventListener("input", () => { if (state.active) state.drafts.set(state.active, $("message-text").value); });
@@ -318,10 +418,11 @@
     assistantRow.append(node("p", "助手 · 生成中（暂未保存）…", "meta"));
     const answerText = node("p", "", "preserve-text");
     assistantRow.append(answerText);
+    state.preview = {id, requestId, userRow, assistantRow};
     if (state.active === id) {
       $("messages").querySelector(".empty")?.remove();
       $("messages").append(userRow, assistantRow);
-      assistantRow.scrollIntoView({block: "nearest"});
+      scrollEnd();
     }
 
     const response = await fetch(`${root}/conversations/${encodeURIComponent(id)}/chat/stream`, {
@@ -346,9 +447,10 @@
       let event;
       try { event = JSON.parse(data); } catch { throw new Error("流式响应格式异常；请重新读取会话确认状态。"); }
       if (event.type === "delta" && typeof event.text === "string") {
+        const follow = nearEnd();
         answerText.textContent += event.text;
         assistantRow.querySelector(".meta").textContent = "助手 · 生成中（暂未保存）…";
-        assistantRow.scrollIntoView({block: "nearest"});
+        if (follow && assistantRow.isConnected) scrollEnd();
       } else if (event.type === "tool") {
         // 前一轮文字是工具调用前的临时说明，不属于正式回答。
         answerText.textContent = "";
@@ -385,15 +487,17 @@
   }
 
   async function sendChat(id, content, retryId = null) {
-    if (state.sending || !id) return;
+    if (state.sending || !id || id !== state.active) return;
     if (retryId && !await confirmAction("重试原问题", "将使用已保存的用户原文重新请求模型，不再插入用户消息；可能再次计费。")) return;
-    if (state.sending) return;
+    if (state.sending || id !== state.active) return;
     const title = state.conversations.find((c) => c.id === id)?.title || "原会话";
     if (!retryId) state.drafts.set(id, content);
     const previous = state.chatRequests.get(id);
     const request = retryId ? null : (previous?.content === content ? previous : {id: crypto.randomUUID(), content});
     if (request) state.chatRequests.set(id, request); // HTTP 结果不确定时再次提交沿用同一标识。
-    state.sending = true; $("message-send").disabled = true;
+    say("app-status", "");
+    state.sending = id; $("message-send").disabled = true;
+    $("archive-generate").disabled = true;
     say("chat-status", "正在生成回复，请勿重复点击…");
     try {
       const base = `/conversations/${encodeURIComponent(id)}/chat`;
@@ -401,12 +505,16 @@
       if (request) state.chatRequests.delete(id);
       if (!retryId && state.drafts.get(id) === content) state.drafts.set(id, "");
       if (state.active === id) $("message-text").value = state.drafts.get(id) || "";
-      say("app-status", turn.status === "succeeded" ? `「${title}」的用户消息与助手回复均已保存。` : `「${title}」尚未取得已保存的回复；请查看原问题状态。`, turn.status === "succeeded" ? "success" : "warning");
+      if (turn.status !== "succeeded" && state.active === id) {
+        say("app-status", `「${title}」尚未取得已保存的回复，请查看原问题状态。`, "warning");
+      }
     } catch (error) {
-      say("app-status", `${error.message} 请重新读取会话确认状态；若原请求尚未保存，再次发送相同草稿会沿用请求标识。`, "error");
+      say("app-status", `「${title}」${error.message} 请重新读取会话确认状态；若原请求尚未保存，再次发送相同草稿会沿用请求标识。`, "error");
     } finally {
+      state.preview = null;
       state.sending = false;
-      if (state.active) await loadSession(state.active);
+      if (!$("panel-market").hidden) loadMarket();
+      if (state.active) await loadSession(state.active, true);
     }
   }
   $("message-form").addEventListener("submit", async (event) => {
@@ -422,41 +530,68 @@
     const retry = archive.pending?.can_retry ? archive.pending.id : null;
     if (!await confirmAction(retry ? "明确重试归档？" : "生成归档摘要？", "将调用外部模型，可能计费。保存结构化摘要和跨会话记忆；有可核对依据时仅生成待确认候选，确认前不改变财务档案。")) return;
     if (state.archiving) return;
-    state.archiving = true;
+    say("archive-result", "");
+    state.archiving = id;
     $("archive-generate").disabled = true;
     say("archive-status", "正在生成并校验归档摘要，请勿重复点击…");
     try {
       const base = `/conversations/${encodeURIComponent(id)}/archive`;
       const result = retry ? await api(`${base}/${encodeURIComponent(retry)}/retry`, "POST", {}) : await api(base, "POST", archive.next_range);
-      say("app-status", result.status === "succeeded" ? `归档成功：消息 #${result.first_sequence}–#${result.last_sequence}，新建 ${result.candidate_count} 个待确认项。当前档案未改变。` : result.error?.message || "归档仍在处理中，请重新读取状态。", result.status === "succeeded" ? "success" : "warning");
-      state.loaded.delete("changes");
+      if (state.active === id) say("archive-result", result.status === "succeeded" ? `归档成功：消息 #${result.first_sequence}–#${result.last_sequence}，新建 ${result.candidate_count} 个待确认项。当前档案未改变。` : result.error?.message || "归档仍在处理中，请重新读取状态。", result.status === "succeeded" ? "success" : "warning");
+      loadDashboard();
       if (state.active === id) $("summaries").parentElement.open = true;
     } catch (error) {
-      say("app-status", `${error.message} 原聊天及先前归档保留，请重新读取会话确认状态。`, "error");
+      if (state.active === id) say("archive-result", `${error.message} 原聊天及先前归档保留，请重新读取会话确认状态。`, "error");
     } finally {
       state.archiving = false;
-      if (state.active) await loadSession(state.active);
+      if (state.active) await loadSession(state.active, true);
       await loadOverview();
       if (!$("panel-changes").hidden) await loadChanges();
     }
   });
 
-  function describeOperations(operations) {
+  function describeOperations(operations, profile = state.profile) {
     return operations.map((change) => {
       if (change.op === "set_finances") return Object.entries(change.values).map(([key, value]) => `${labels[key] || key}：${value === null ? "未知（清空该数值）" : shown(value)} ${change.currency}`).join("\n");
       if (change.op === "set_risk") return `风险偏好：${riskNames[change.value] || "未填写"}`;
       if (change.op === "set_goal") { const g = change.goal; return `保存财务目标：${g.name}\n目标金额：${shown(g.target_amount)} ${g.currency}\n目标日期：${shown(g.target_date)}`; }
       if (change.op === "set_holding") { const h = change.holding; return `保存持仓：${h.asset_code}\n数量：${shown(h.quantity)}\n单位成本：${shown(h.unit_cost)} ${h.currency}`; }
-      const items = change.op === "remove_goal" ? state.profile?.goals : state.profile?.holdings;
+      const items = change.op === "remove_goal" ? profile?.goals : profile?.holdings;
       const found = items?.find((item) => item.id === change.id);
       return `删除${change.op === "remove_goal" ? "财务目标" : "持仓"}：${found?.name || found?.asset_code || `编号 ${change.id}`}`;
     }).join("\n\n");
   }
+  function comparison(change, profile) {
+    const box = node("div", undefined, "comparison");
+    const pair = (label, before, after) => {
+      const row = node("div");
+      row.append(node("b", label), node("span", "当前 · " + before), node("span", "→", "arrow"), node("strong", "拟改为 " + after));
+      box.append(row);
+    };
+    for (const op of change.operations) {
+      if (op.op === "set_finances") {
+        for (const [key, val] of Object.entries(op.values)) {
+          const current = profile[key] == null ? "未填写" : profile[key] + " " + profile.currency;
+          pair(labels[key], current, val == null ? "清空" : val + " " + op.currency);
+        }
+      } else if (op.op === "set_risk") {
+        pair("风险偏好", riskNames[profile.risk_preference] || "未填写", riskNames[op.value] || "清空");
+      } else {
+        const kind = op.op.endsWith("goal") ? "goal" : "holding";
+        const found = profile[kind + "s"].find(item => item.id === (op.id || op[kind]?.id));
+        pair(kind === "goal" ? "目标" : "持仓", found ? describeOperations([{op: "set_" + kind, [kind]: found}]) : "无记录",
+          op.id ? "删除" : describeOperations([op]));
+      }
+    }
+    return box;
+  }
   function setChangesBusy(value) {
     state.changesBusy = value;
+    $("changes-reload").disabled = value;
     $("changes-list").querySelectorAll("button").forEach((button) => { button.disabled = value; });
   }
   function beginChangesOperation() {
+    ++state.changesRequest;
     setChangesBusy(true);
     say("app-status", "");
     say("changes-status", "");
@@ -464,18 +599,19 @@
   async function loadChanges() {
     const ticket = ++state.changesRequest;
     say("changes-status", "正在读取候选…");
+    $("changes-list").replaceChildren();
     try {
-      const rows = await api("/profile-changes");
+      const [rows, profile] = await Promise.all([api("/profile-changes"), api("/profile")]);
       if (ticket !== state.changesRequest) return;
-      $("changes-list").replaceChildren();
+      rows.sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending"));
       if (!rows.length) $("changes-list").append(node("p", "暂无候选。可在对话记录中显式归档，生成有原文依据的候选。", "empty"));
       const batches = new Map();
       for (const change of rows) {
         if (change.archive_id && !batches.has(change.archive_id)) {
           const members = rows.filter((row) => row.archive_id === change.archive_id);
           const pending = members.filter((row) => row.status === "pending");
-          const group = node("article", undefined, "card");
-          group.append(node("h3", `同批次归档候选 · ${change.source_conversation.title}`), node("p", `批次：${change.archive_id}`, "meta preserve-text"));
+          const group = node("article", undefined, "card batch");
+          group.append(node("h3", `归档批次 · ${change.source_conversation.title}`));
           if (pending.length) {
             group.append(node("p", "请先逐条拒绝不想应用的项，再合并确认全部剩余项。单条确认仍可用，但可能使同批次其他项发生版本冲突。", "hint"));
             const confirmBatch = node("button", `合并确认剩余 ${pending.length} 项`);
@@ -484,12 +620,13 @@
               if (state.changesBusy) return;
               beginChangesOperation();
               try {
-                const description = pending.map((row, index) => `${index + 1}. ${describeOperations(row.operations)}\n原始用户消息：${row.source_message.content}\n基于档案版本 ${row.base_version}`).join("\n\n");
+                const description = pending.map((row, index) => `${index + 1}. ${describeOperations(row.operations, profile)}\n原始用户消息：${row.source_message.content}\n基于档案版本 ${row.base_version}`).join("\n\n");
                 if (!await confirmAction("合并确认以下全部变更？", `${description}\n\n请核对模型是否正确理解原文及金额单位。一次校验版本并更新档案；同一字段有不同目标值时将拒绝，不会覆盖。`)) {
                   say("changes-status", "已取消确认，未写入。");
                   return;
                 }
                 await api(`/profile-change-batches/${encodeURIComponent(change.archive_id)}/confirm`, "POST", {change_ids: pending.map((row) => row.id)});
+                loadDashboard();
                 await loadChanges();
                 await loadProfile(true);
                 say("app-status", "批次合并确认成功。档案页如有未保存草稿，请重新读取后核对。", "success");
@@ -506,7 +643,23 @@
       for (const change of rows) {
         const card = node("article", undefined, "candidate card");
         const status = {pending: "待确认", confirmed: "已确认", rejected: "已拒绝"}[change.status];
-        card.append(node("h3", status), node("p", "拟写入值（金额为币种基本单位，请与原文核对）：", "hint"), node("p", describeOperations(change.operations), "preserve-text"), node("p", `来源会话：${change.source_conversation.title}`), node("blockquote", change.source_message.content, "preserve-text"), node("p", `基于档案版本 ${change.base_version} · 创建于 ${time(change.created_at)}`, "meta"));
+        card.dataset.status = change.status;
+        card.append(node("h3", status));
+        if (change.status === "pending") {
+          card.append(comparison(change, profile));
+        } else {
+          const result = node("div", undefined, "history-result");
+          result.append(node("span", change.status === "confirmed" ? "已应用" : "未应用 · 此次拒绝未修改档案"),
+            node("strong", describeOperations(change.operations, null)));
+          card.append(result);
+        }
+        card.append(
+          node("p", `来源会话 · ${change.source_conversation.title}`, "source"),
+          node("blockquote", change.source_message.content, "preserve-text"),
+          node("p", `基于档案版本 ${change.base_version} · ${time(change.created_at)}`, "meta"));
+        if (change.status === "pending" && change.base_version !== profile.version) {
+          card.append(node("p", "档案版本已变化，旧版本候选无法直接确认。", "feedback warning"));
+        }
         if (change.processed_at) card.append(node("p", `处理时间：${time(change.processed_at)}${change.applied_version === null ? "" : ` · 应用后版本 ${change.applied_version}`}`, "meta"));
         if (change.status === "pending") {
           const actions = node("div", undefined, "actions");
@@ -516,11 +669,12 @@
             if (state.changesBusy) return;
             beginChangesOperation();
             try {
-              if (action === "confirm" && !await confirmAction("确认应用以下修改？", `${describeOperations(change.operations)}\n\n原始用户消息：${change.source_message.content}\n\n请核对模型是否正确理解原文及金额单位。仅在确认后写入当前档案；旧版本冲突将拒绝保存。`)) {
+              if (action === "confirm" && !await confirmAction("确认应用以下修改？", `${describeOperations(change.operations, profile)}\n\n原始用户消息：${change.source_message.content}\n\n请核对模型是否正确理解原文及金额单位。仅在确认后写入当前档案；旧版本冲突将拒绝保存。`)) {
                 say("changes-status", "已取消确认，未写入。");
                 return;
               }
               await api(`/profile-changes/${encodeURIComponent(change.id)}/${action}`, "POST", {});
+              loadDashboard();
               actions.remove();
               card.querySelector("h3").textContent = action === "confirm" ? "已确认" : "已拒绝";
               await loadChanges();
@@ -534,7 +688,7 @@
         }
         (batches.get(change.archive_id) || $("changes-list")).append(card);
       }
-      say("changes-status", `已读取 ${rows.length} 条候选记录。`);
+      say("changes-status", "");
     } catch (error) { if (ticket === state.changesRequest) say("changes-status", error.message, "error"); }
   }
   $("changes-reload").addEventListener("click", loadChanges);
@@ -542,28 +696,44 @@
   const metricNames = {price: "股票价格", nav: "基金净值", index_level: "指数点位", spot_price: "贵金属日线收盘价"};
   const refreshNames = {not_requested: "仅查看缓存", not_needed: "命中有效缓存", updated: "刷新成功", failed: "本次刷新失败", superseded: "本次结果未覆盖已有缓存"};
   function drawMarket(model) {
-    const {asset, result, loading, error} = model;
-    const row = result?.data;
-    const simulated = row?.is_simulated ?? asset.is_simulated;
-    model.card.replaceChildren(node("h3", asset.display_name), node("span", simulated ? "模拟数据" : asset.asset_type === "commodity" ? "真实历史日线（非实时）" : "真实日线数据（非实时）", "badge"));
-    const provider = row?.provider_id ?? asset.provider_id;
-    const upstream = {stock: "东方财富 · 不复权日线收盘", index: "新浪财经 · 日线收盘", fund: "天天基金/东方财富 · 正式单位净值", commodity: "上海黄金交易所 · 历史行情"};
-    model.card.append(node("p", `来源：${provider}${simulated ? "" : ` / AKShare / ${upstream[asset.asset_type]}`}`));
-    model.card.append(node("p", metricNames[asset.metrics[0].metric]), node("p", row ? row.value : "暂无数据", "quote-value"));
-    if (row) {
-      const unit = {currency_per_share: `${row.currency}/股`, currency_per_unit: `${row.currency}/份`, points: "点（无币种）", cny_per_gram: "CNY/克", cny_per_kg: "CNY/千克"}[row.unit];
-      model.card.append(node("p", `单位：${unit}`), node("p", row.data_time_kind === "date" ? `数据日期：${row.data_time}（仅日期）` : `数据时间：${time(row.data_time)}`), node("p", `获取时间：${time(row.fetched_at)}`, "meta"), node("p", `过期时间：${time(row.expires_at)}`, "meta"));
-    }
-    if (result) {
-      model.card.append(node("p", {fresh: "缓存有效（不代表实时）", stale: "缓存已过期，当前展示旧值", missing: "暂无可用缓存"}[result.cache_status], result.cache_status === "stale" ? "warning-text" : ""), node("p", `刷新结果：${refreshNames[result.refresh_status]}`));
-      if (result.error) model.card.append(node("p", result.error.message, "feedback warning"));
-    }
-    if (error) model.card.append(node("p", error, "feedback error"));
-    const button = node("button", loading ? "正在读取…" : "手动刷新");
-    button.disabled = loading; button.addEventListener("click", () => loadQuote(model, true));
-    model.card.append(button);
+    const {asset, result, loading, error, card} = model;
+    const quote = result?.data;
+    const simulated = quote?.is_simulated ?? asset.is_simulated;
+    const {metric, unit, currency} = asset.metrics[0];
+    const units = {currency_per_share: currency + "/股", currency_per_unit: currency + "/份", points: "点", cny_per_gram: "CNY/克", cny_per_kg: "CNY/千克"};
+    const upstream = {stock: "东方财富 · 不复权收盘", index: "新浪财经", fund: "天天基金 / 东方财富", commodity: "上海黄金交易所"};
+    const type = asset.asset_type;
+    const name = node("div", undefined, "asset");
+    const symbol = node("i", undefined, type + (unit === "cny_per_kg" ? " silver" : ""));
+    symbol.append(icon({stock:"market", index:"market", fund:"pie", commodity:"metal"}[type]));
+    const label = node("div");
+    const product = type !== "commodity" ? metricNames[metric] : unit === "cny_per_kg" ? "延期交收合约 · 日线收盘" : "现货实盘 · 日线收盘";
+    label.append(node("h3", asset.display_name), node("p", product, "meta"));
+    name.append(symbol, label);
+    const price = node("div", undefined, "price");
+    price.append(node("b", quote ? grouped(quote.value) : loading ? "读取中…" : "暂无数据", "quote-value"), node("span", units[unit], "meta"));
+    const source = node("div", undefined, "origin");
+    const dateOnly = quote?.data_time_kind === "date";
+    const date = dateOnly ? quote.data_time : time(quote?.data_time);
+    source.append(node("span", simulated ? "模拟数据" : "真实历史数据", "badge" + (simulated ? " demo" : "")),
+      node("p", simulated ? "固定虚构样例" : "AKShare / " + upstream[type], "meta"), node("p", (dateOnly ? "数据日期 · " : "数据时间 · ") + date));
+    const detail = node("details");
+    const cache = {fresh:"缓存有效", stale:"缓存过期 · 旧值", missing:"无缓存"};
+    detail.append(node("summary", loading ? "读取中…" : cache[result?.cache_status] || "读取失败"),
+      node("p", "提供器 · " + asset.provider_id),
+      node("p", "缓存有效仅表示近期获取，时间按本机时区显示。"),
+      node("p", "获取 · " + time(quote?.fetched_at)), node("p", "过期 · " + time(quote?.expires_at)));
+    const info = node("div", undefined, "cache " + result?.cache_status);
+    info.append(detail, node("p", refreshNames[result?.refresh_status] || "", "meta"));
+    const button = node("button", "手动刷新", "secondary");
+    button.disabled = loading;
+    button.addEventListener("click", () => loadQuote(model, true));
+    card.replaceChildren(name, price, source, info, button);
+    if (error || result?.error) card.append(node("p", error || result.error.message, "feedback warning"));
   }
   async function loadQuote(model, refresh = false) {
+    if (model.refreshing) return;
+    model.refreshing = refresh;
     const ticket = ++model.sequence;
     model.loading = true; model.error = ""; drawMarket(model);
     const value = {asset_id: model.asset.asset_id, metric: model.asset.metrics[0].metric};
@@ -571,13 +741,16 @@
       const result = refresh ? await api("/market/refresh", "POST", value) : await api(`/market/cache?${new URLSearchParams(value)}`);
       if (ticket === model.sequence) model.result = result;
     } catch (error) { if (ticket === model.sequence) model.error = error.message; }
-    finally { if (ticket === model.sequence) { model.loading = false; drawMarket(model); } }
+    finally { if (ticket === model.sequence) { model.refreshing = false; model.loading = false; drawMarket(model); } }
   }
+  let marketTicket = 0;
   async function loadMarket() {
+    const ticket = ++marketTicket;
     say("market-status", "正在读取资产目录与缓存…");
     try {
       if (!state.market.size) {
         const assets = await api("/market/assets");
+        if (ticket !== marketTicket) return;
         $("market-list").replaceChildren();
         for (const asset of assets) {
           const model = {asset, card: node("article", undefined, "card market-card"), sequence: 0, result: null};
@@ -585,8 +758,8 @@
         }
       }
       await Promise.all([...state.market.values()].map((model) => loadQuote(model)));
-      say("market-status", "已读取缓存；获取新记录请点击各项的手动刷新。");
-    } catch (error) { say("market-status", error.message, "error"); }
+      if (ticket === marketTicket) say("market-status", "");
+    } catch (error) { if (ticket === marketTicket) say("market-status", error.message, "error"); }
   }
   $("market-reload").addEventListener("click", loadMarket);
 
@@ -598,11 +771,20 @@
       $(`panel-${tab.dataset.tab}`).hidden = !selected;
     }
     const name = button.dataset.tab;
-    if (!state.loaded.has(name)) {
-      state.loaded.add(name);
-      if (name === "chat") loadConversations();
-      if (name === "changes") loadChanges();
-      if (name === "market") loadMarket();
+    window.scrollTo(0, 0);
+    say("app-status", "");
+    if (name === "dashboard") loadDashboard();
+    if (name === "market") loadMarket();
+    if (name === "profile" && !state.dirty && !state.saving) return loadProfile();
+    if (name === "changes" && !state.changesBusy) loadChanges();
+
+    if (name === "chat") {
+      if (!state.chatLoaded) loadConversations();
+      if (state.pendingScroll != null) {
+        if (state.pendingScroll === "end") scrollEnd();
+        else messagesBox.scrollTop = state.pendingScroll;
+        state.pendingScroll = null;
+      }
     }
   }
   for (const tab of tabs) {
@@ -614,6 +796,23 @@
       tabs[index].focus(); activateTab(tabs[index]);
     });
   }
-  state.loaded.add("profile");
-  loadProfile();
+  $("about").addEventListener("click", () => $("about-dialog").showModal());
+  for (const close of document.querySelectorAll("[data-close]")) {
+    close.addEventListener("click", () => close.closest("dialog").close());
+  }
+  for (const action of document.querySelectorAll("[data-go]")) {
+    action.addEventListener("click", async () => {
+      const tab = $("tab-" + action.dataset.go);
+      tab.focus();
+      await activateTab(tab);
+      if ($("panel-" + action.dataset.go).hidden) return;
+      if (action.dataset.area) {
+        const area = $("area-" + action.dataset.area);
+        area.focus();
+        area.scrollIntoView({block: "start"});
+      }
+    });
+  }
+  const loadDashboard = dashboardView({$, api, node, say, time, icon});
+  loadDashboard();
 })();

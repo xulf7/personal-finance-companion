@@ -203,6 +203,12 @@ python -m flask --app app:create_app md-show
 
 `md-refresh` 逐项强制获取当前配置目录，默认 mock；`md-refresh-real` 显式获取真实目录但不修改环境配置。每项独立原子提交，部分失败时保留已成功的项，并以非零退出码和逐项 error 说明结果。`md-show` 仅查看当前配置对应缓存和完整定义，始终只读。三者都不修改 SP/CA，也不改变原有 `seed-demo` 的幂等和保护行为；仅有 MD 数据不会阻止空 SP/CA 的显式演示填充。没有后台线程、自动刷新、交易日历或行情历史库。切换/查看命令见 [README](../README.md#akshare-真实日线切换刷新与查看)。
 
+## T10.2 总览口径
+
+`Store.dashboard()` 在一个 SQLite 读事务内读取已确认 SP（含目标和持仓），并统计 `profile_changes.status='pending'`。不写入新表，无需迁移。收入、支出和两项预算共用已确认基础币种。Decimal 计算月结余和计划预算合计，保留两位小数，显示百分比仅用于预算构成。零金额与未知分开处理，具体字段见 [总览接口](API.md#财务总览)。
+
+不将待确认值、聊天假设或归档摘要计入财务数字，不用现金推算储蓄进度，不对持仓换汇、估值或推算收益。市场页读取和重新读取只查缓存，手动刷新向提供器取数。聊天的 query_market 通过 MDService.query 在缺失或过期时也可取数。
+
 ## T04 界面与 HTTP 适配
 
 `app/api.py` 复用 Store/MDService/ChatService/ArchiveService，不复制 SQL 或业务状态规则；接口见 [API.md](API.md)。原始消息 POST 仅接受 content，服务端固定 user；摘要/Overview 保留只读接口，生成走 T07 显式归档，不接受任意模型内容写库。档案表单映射为已有有限操作，携带编辑基于的版本，子项删除先确认、统一保存；409 时保留草稿且不自动换版本重试。候选确认继续使用原子版本校验与幂等规则。

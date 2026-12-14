@@ -24,6 +24,9 @@ class Element {
     this.events.set(type, listeners.filter((l) => !l.once));
     await Promise.all(listeners.map(({handler}) => handler({target: this, preventDefault() {}})));
   }
+  contains() { return false; }
+  scrollIntoView() {}
+  before(element) { element.remove(); }
   showModal() { this.open = true; }
 }
 const elements = new Map();
@@ -34,7 +37,8 @@ const row = (id, archive, field, value, content) => ({id, archive_id: archive, s
   operations: [{op: "set_finances", currency: "CNY", values: {[field]: value}}]});
 const rows = [row("a", "batch-a", "investment_budget", "9000000.00", "投资预算900，单位万元"),
   row("b", "batch-b", "cash", "3000.00", "现金三千"), row("c", null, "investment_budget", "950.00", "投资九百五")];
-const profile = {version: 1, currency: "CNY", risk_preference: null, goals: [], holdings: [], investment_budget: "800.00"};
+const profile = {income: null, expenses: null, cash: null, debt: null, savings_budget: null,
+  version: 1, currency: "CNY", risk_preference: null, goals: [], holdings: [], investment_budget: "800.00"};
 const writes = [];
 const conflict = "档案版本冲突：基于 1，当前 2；请重新读取并确认";
 async function fetch(url, options) {
@@ -48,12 +52,12 @@ async function fetch(url, options) {
   }
   return {ok: true, status: 200, json: async () => ({data: structuredClone(data)})};
 }
-const context = {document, fetch, console, Option: function(text, value) { const e = new Element("option"); e.textContent = text; e.value = value; return e; }};
+const context = {document, fetch, console, dashboardView: () => () => {}, Option: function(text, value) { const e = new Element("option"); e.textContent = text; e.value = value; return e; }};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), context);
 const buttons = () => get("changes-list").querySelectorAll("button");
 const batchButton = () => buttons().find((b) => b.textContent.startsWith("合并确认"));
 const singleButton = (label) => buttons().find((b) => b.textContent === label && b.parent.parent.textContent.includes("投资九百五"));
-const finishDialog = async (choice) => { get("confirm-dialog").returnValue = choice; await get("confirm-dialog").emit("close"); };
+const finishDialog = async (choice) => { get("confirm-dialog").open = false; get("confirm-dialog").returnValue = choice; await get("confirm-dialog").emit("close"); };
 const assertCleared = () => { assert.equal(get("app-status").textContent, ""); assert.equal(get("changes-status").textContent, ""); };
 
 (async () => {
@@ -97,5 +101,43 @@ const assertCleared = () => { assert.equal(get("app-status").textContent, ""); a
   assert.match(get("app-status").textContent, /已拒绝/);
   assert.ok(!get("changes-status").textContent.includes(conflict));
   assert.equal(writes.length, count + 1);
+  profile.investment_budget = "1234.00";
+  await get("changes-reload").emit("click");
+  const cards = get("changes-list").querySelectorAll(".candidate");
+  const history = status => cards.find(card => card.dataset.status === status).textContent;
+  assert.match(history("confirmed"), /已应用每月投资预算：9000000\.00 CNY/);
+  assert.match(history("rejected"), /未修改档案每月投资预算：950\.00 CNY/);
+  for (const status of ["confirmed", "rejected"]) {
+    assert.doesNotMatch(history(status), /1234\.00|拟改为|当前 ·/);
+  }
+  assert.match(history("pending"), /当前 · .*拟改为/);
+  // 复用实际表单事件，模拟另一标签页在无变化保存后更新档案。
+  profile.investment_budget = "800.00";
+  await get("profile-reload").emit("click");
+  const form = get("profile-form");
+  const budget = get("investment_budget");
+  const beforeSave = writes.length;
+  for (const original of ["800.00", "800"]) {
+    budget.value = "1000";
+    await form.emit("input");
+    budget.value = original;
+    await form.emit("input");
+    await form.emit("submit");
+    assert.equal(writes.length, beforeSave);
+    assert.equal(get("draft-note").textContent, "");
+    assert.match(get("profile-status").textContent, /没有需要保存的修改/);
+    const reload = get("profile-reload").emit("click");
+    assert.equal(get("confirm-dialog").open, false, "无修改时不应提示覆盖草稿");
+    await reload;
+  }
+  profile.investment_budget = "900.00";
+  await get("profile-reload").emit("click");
+  assert.equal(budget.value, "900.00");
+  budget.value = "1100";
+  await form.emit("input");
+  const reloadDraft = get("profile-reload").emit("click");
+  assert.equal(get("confirm-dialog").open, true);
+  await finishDialog("cancel"); await reloadDraft;
+  assert.equal(budget.value, "1100");
   console.log("candidate feedback, dialogs and cancel: OK (DOM/API doubles)");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
