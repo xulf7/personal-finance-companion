@@ -6,79 +6,148 @@
   <link rel="icon" href="data:,">
   <title>Personal Finance Companion</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
   <script defer src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
 <body data-api-root="{{ request.script_root }}/api">
+  {% from "icons.html" import icon, symbols %}
+  {{ symbols() }}
+  <header>
+    <div class="bar">
+      <div class="brand"><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#076553"/><path fill="#fff" d="M21 6 7 25l14-3zM7 28h26l-6 5H12z"/><path fill="#ffc777" d="M24 12v10l9 3z"/></svg><span>Personal Finance Companion</span></div>
+      <nav role="tablist" aria-label="主要功能">
+        {% for id, label, glyph in [('dashboard','总览','home'), ('profile','财务档案','wallet'), ('chat','AI 助手','spark'), ('changes','待确认变更','check'), ('market','市场数据','market')] %}
+        <button id="tab-{{ id }}" data-tab="{{ id }}" role="tab" aria-selected="{{ 'true' if loop.first else 'false' }}" aria-controls="panel-{{ id }}" tabindex="{{ 0 if loop.first else -1 }}">{{ icon(glyph) }}{{ label }}{% if id == 'changes' %}<span id="pending" hidden></span>{% endif %}</button>
+        {% endfor %}
+      </nav>
+      <button class="quiet" id="about">{{ icon('lock') }}本地存储</button>
+    </div>
+  </header>
   <main>
-    <header class="page-header">
-      <div><p class="eyebrow">MIS2001 · 个人金融规划助手</p><h1>Personal Finance Companion</h1>
-      <p>管理当前财务档案，保留对话与决策依据，查看市场数据。</p></div>
-      <a class="health" href="{{ url_for('pages.health') }}">健康检查</a>
-    </header>
-    <p class="notice">发送、归档或明确重试会调用外部模型、可能计费；聊天可按需查历史摘要、查行情和计算储蓄目标。归档可生成待确认候选，确认前不改档案。行情默认虚构样例，可显式选择 AKShare 日线，均非实时行情。聊天逐段显示，断线后请重新读取会话，明确重试可能再次计费。尚未实现交易或后台自动归档。</p>
-    <nav class="tabs" role="tablist" aria-label="业务导航">
-      <button id="tab-profile" role="tab" aria-selected="true" aria-controls="panel-profile" data-tab="profile">财务档案</button>
-      <button id="tab-chat" role="tab" aria-selected="false" aria-controls="panel-chat" tabindex="-1" data-tab="chat">对话记录</button>
-      <button id="tab-changes" role="tab" aria-selected="false" aria-controls="panel-changes" tabindex="-1" data-tab="changes">待确认变更</button>
-      <button id="tab-market" role="tab" aria-selected="false" aria-controls="panel-market" tabindex="-1" data-tab="market">市场数据</button>
-    </nav>
     <p id="app-status" role="status" aria-live="polite"></p>
-
-    <section id="panel-profile" role="tabpanel" aria-labelledby="tab-profile">
-      <div class="section-heading"><div><h2>当前财务档案</h2><p id="profile-version">正在读取档案…</p></div><button id="profile-reload" type="button" class="secondary">重新读取档案</button></div>
-      <p class="hint">空白表示未填写，0 表示明确为零。重要变更仅在你点击保存后写入当前档案。</p>
+    <section id="panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
+      <div class="heading"><div><h1>财务总览</h1><p id="snapshot">正在读取已确认档案…</p></div><div class="actions"><button data-go="profile" class="secondary">{{ icon('edit') }}编辑档案</button><button data-go="chat">{{ icon('spark') }}问 AI 助手</button></div></div>
+      <p id="dashboard-status" role="status" aria-live="polite"></p>
+      <div id="dashboard-content" hidden>
+        <div class="top-grid">
+          <article class="hero">
+            <h2>每月收支结余 <small class="currency"></small></h2>
+            <strong id="balance"></strong>
+            <p id="balance-note">收入减支出，预算不重复扣除</p>
+            <div class="flows">
+              <div><p>{{ icon('down') }}每月收入</p><b id="dash-income"></b></div>
+              <div><p>{{ icon('up') }}每月支出</p><b id="dash-expenses"></b></div>
+            </div>
+          </article>
+          <article class="card plan">
+            <div class="section-heading"><h2>每月预算分配</h2><small class="currency"></small></div>
+            <div class="chart">
+              <div class="ring" id="ring"><div><span>预算合计</span><b id="budget-total"></b></div></div>
+              <div class="legend">
+                <div><span>储蓄预算</span><b id="dash-savings_budget"></b></div>
+                <div><span>投资预算</span><b id="dash-investment_budget"></b></div>
+              </div>
+            </div>
+            <p class="hint" id="budget-note"></p>
+          </article>
+        </div>
+        <div class="metrics">
+          <article class="card metric"><i>{{ icon('wallet') }}</i><div><p>当前现金</p><b id="dash-cash"></b></div></article>
+          <article class="card metric"><i>{{ icon('card') }}</i><div><p>当前负债</p><b id="dash-debt"></b></div></article>
+          <button class="card metric" data-go="changes"><i>{{ icon('check') }}</i><span>待确认变更<b id="dash-pending"></b></span>{{ icon('next') }}</button>
+        </div>
+        <div class="lists">
+          {% for area, title, glyph in [('goals','财务目标','goal'),('holdings','持仓明细','case')] %}
+          <article class="card">
+            <div class="section-heading"><h2>{{ icon(glyph) }}{{ title }}</h2><button class="quiet" data-go="profile" data-area="{{ area }}">管理{{ icon('next') }}</button></div>
+            <div id="dash-{{ area }}"></div>
+          </article>
+          {% endfor %}
+        </div>
+      </div>
+      <button class="secondary" hidden id="dashboard-reload">重新读取总览</button>
+    </section>
+    <section id="panel-profile" role="tabpanel" aria-labelledby="tab-profile" hidden>
+      <div class="heading"><div><h1>财务档案</h1><p id="profile-version">正在读取档案…</p></div><div class="actions"><button class="secondary" id="profile-reload" aria-label="重新读取档案" title="重新读取档案">{{ icon('reload') }}<span>重新读取档案</span></button><button form="profile-form" id="profile-save" disabled>{{ icon('check') }}保存财务档案</button></div></div>
       <p id="profile-status" role="status" aria-live="polite"></p>
       <form id="profile-form">
         <fieldset id="profile-fields" disabled>
-          <legend>基础财务情况</legend>
+          <article class="card">
+            <div class="section-heading"><h2>{{ icon('wallet') }}基础财务情况</h2><span class="hint">留空表示未知，0 表示明确为零</span></div>
           <div class="form-grid">
-            <label>基础财务币种<select id="profile-currency"><option value="">未填写</option><option value="CNY">人民币 CNY</option><option value="USD">美元 USD</option><option value="HKD">港币 HKD</option><option value="EUR">欧元 EUR</option><option value="GBP">英镑 GBP</option><option value="JPY">日元 JPY</option></select></label>
+            <label>基础币种<select id="profile-currency"><option value="">未填写</option><option value="CNY">人民币 CNY</option><option value="USD">美元 USD</option><option value="HKD">港币 HKD</option><option value="EUR">欧元 EUR</option><option value="GBP">英镑 GBP</option><option value="JPY">日元 JPY</option></select></label>
             <label>风险偏好<select id="profile-risk"><option value="">未填写</option><option value="low">低风险</option><option value="medium">中等风险</option><option value="high">高风险</option></select></label>
-            <label>每月收入<input id="income" type="text" inputmode="decimal" placeholder="未填写"></label>
-            <label>每月支出<input id="expenses" type="text" inputmode="decimal" placeholder="未填写"></label>
-            <label>每月储蓄预算<input id="savings_budget" type="text" inputmode="decimal" placeholder="未填写"></label>
-            <label>每月投资预算<input id="investment_budget" type="text" inputmode="decimal" placeholder="未填写"></label>
-            <label>当前现金<input id="cash" type="text" inputmode="decimal" placeholder="未填写"></label>
-            <label>当前负债<input id="debt" type="text" inputmode="decimal" placeholder="未填写"></label>
+            <label><span>每月收入 <small class="finance-unit"></small></span><input id="income" type="text" inputmode="decimal" placeholder="未填写"></label>
+            <label><span>每月支出 <small class="finance-unit"></small></span><input id="expenses" type="text" inputmode="decimal" placeholder="未填写"></label>
+            <label><span>每月储蓄预算 <small class="finance-unit"></small></span><input id="savings_budget" type="text" inputmode="decimal" placeholder="未填写"></label>
+            <label><span>每月投资预算 <small class="finance-unit"></small></span><input id="investment_budget" type="text" inputmode="decimal" placeholder="未填写"></label>
+            <label><span>当前现金 <small class="finance-unit"></small></span><input id="cash" type="text" inputmode="decimal" placeholder="未填写"></label>
+            <label><span>当前负债 <small class="finance-unit"></small></span><input id="debt" type="text" inputmode="decimal" placeholder="未填写"></label>
           </div>
           <p id="currency-help" class="hint">基础币种首次确定后不能直接修改；本应用不自动换汇。金额最多两位小数。</p>
-          <div class="section-heading"><h3>财务目标</h3><button id="goal-add" type="button" class="secondary">新增目标</button></div>
-          <div id="goals"></div>
-          <div class="section-heading"><h3>基本持仓</h3><button id="holding-add" type="button" class="secondary">新增持仓</button></div>
-          <div id="holdings"></div>
-          <p class="hint">持仓数量最多八位小数、单位成本最多两位小数；不计算实时市值或跨币种合计。</p>
-          <button id="profile-save" type="submit">保存财务档案</button>
+
+          </article>
+          {% for kind, title, glyph in [('goal','财务目标','goal'),('holding','持仓','case')] %}
+          <article class="card" id="area-{{ kind }}s" tabindex="-1">
+            <div class="section-heading"><h2>{{ icon(glyph) }}{{ title }}</h2><button id="{{ kind }}-add" type="button" class="secondary">{{ icon('plus') }}新增{{ '目标' if kind=='goal' else '持仓' }}</button></div>
+            <div id="{{ kind }}s"></div>
+            {% if kind=='holding' %}<p class="hint">数量最多八位小数，单位成本最多两位小数。持仓不按行情估值。</p>{% endif %}
+          </article>
+          {% endfor %}
+          <div id="profile-footer"><div class="actions bottom"><span id="draft-note"></span><button type="submit">保存财务档案</button></div></div>
         </fieldset>
       </form>
     </section>
-
     <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
-      <div class="section-heading"><h2>对话记录</h2><button id="chat-reload" type="button" class="secondary">重新读取会话</button></div>
-      <form id="conversation-form" class="inline-form"><label>新会话名称<input id="conversation-title" required maxlength="200" placeholder="例如：本月预算讨论"></label><button type="submit">新建会话</button></form>
-      <label class="session-picker">当前会话<select id="conversation-select" disabled><option value="">请选择会话</option></select></label>
-      <p id="chat-status" role="status" aria-live="polite"></p>
-      <div id="messages" class="messages" aria-label="历史消息"></div>
-      <form id="message-form"><label>用户问题<textarea id="message-text" rows="3" required maxlength="4000" disabled></textarea></label><p class="hint">发送时提供当前档案、历史概览和近期消息；按需查历史摘要、当前目录行情或计算固定月存入目标（不计收益）。可查询黄金 Au99.99 与白银延期交收合约 Ag(T+D) 的历史日线并作中性比较；数据不是实时报价，也不构成买卖建议。不会自动修改档案、摘要或候选。多次模型调用可能增加等待与费用；失败请重试原问题，避免重新发送。</p><button id="message-send" type="submit" disabled>发送并获取回复</button></form>
-      <div class="actions"><button id="archive-generate" type="button" class="secondary" disabled>生成归档摘要</button></div>
+      <div class="chat-shell card">
+        <aside>
+          <h2>{{ icon('chat') }}历史会话</h2>
+          <button id="new-session">{{ icon('plus') }}新建会话</button>
+          <div id="sessions"></div>
+          <select id="conversation-select" aria-label="当前会话" disabled></select>
+        </aside>
+        <div class="thread">
+          <div class="thread-head"><h2 id="conversation-name">AI 助手</h2><button class="secondary" id="chat-reload" aria-label="重新读取会话" title="重新读取会话">{{ icon('reload') }}<span>重新读取会话</span></button><button id="memory" class="secondary">{{ icon('archive') }}归档与摘要</button></div>
+          <p id="chat-status" role="status" aria-live="polite"></p>
+          <div id="messages" tabindex="0" aria-label="对话记录"></div>
+          <form id="message-form">
+            <div class="compose"><textarea id="message-text" aria-label="用户问题" rows="2" placeholder="聊聊你的财务计划…" required maxlength="4000" disabled></textarea>
+            <button id="message-send" type="submit" disabled>{{ icon('send') }}发送</button></div>
+            <p class="hint">发送会向外部模型提供档案、概览与近期消息，可能计费。聊天不会自动修改档案。</p>
+          </form>
+        </div>
+      </div>
+      <dialog id="create-session" aria-labelledby="new-title">
+        <h2 id="new-title">新建会话</h2>
+        <form id="conversation-form"><label>会话名称<input id="conversation-title" required maxlength="200" placeholder="例如：本月预算讨论"></label>
+          <p id="create-error" role="alert"></p><div class="actions bottom"><button type="button" class="secondary" data-close>取消</button><button type="submit">创建会话</button></div>
+        </form>
+      </dialog>
+      <dialog id="archive-dialog" aria-label="归档与摘要">
+        <div class="section-heading"><h2>归档与摘要</h2><button class="quiet" data-close>关闭</button></div>
+        <p class="hint">归档将调用外部模型，可能计费。候选需确认后才生效。</p>
+        <p id="archive-result" role="status"></p>
+        <button id="archive-generate" disabled>生成归档摘要</button>
       <p id="archive-status" role="status" aria-live="polite">选择会话后检查可归档范围。</p>
       <details><summary>查看会话摘要</summary><p class="hint">摘要中的“当时确认”属于历史记录，当前状态请以财务档案为准。</p><div id="summaries"></div></details>
       <details><summary>查看历史决策概览 CA Overview</summary><div id="overview"></div></details>
+      </dialog>
     </section>
-
     <section id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" hidden>
-      <div class="section-heading"><h2>财务变更候选</h2><button id="changes-reload" type="button" class="secondary">重新读取候选</button></div>
-      <p class="hint">请核对来源与具体修改。同批次先逐条拒绝不想应用的项，再合并确认剩余项；查看页面不会修改 SP，历史摘要也不会覆盖当前档案。</p>
+      <div class="heading"><div><h1>待确认变更</h1><p>核对原文与金额，确认后才会更新财务档案。</p></div><div class="actions"><button class="secondary" id="changes-reload" aria-label="重新读取候选" title="重新读取候选">{{ icon('reload') }}<span>重新读取候选</span></button></div></div>
       <p id="changes-status" role="status" aria-live="polite"></p><div id="changes-list"></div>
     </section>
-
     <section id="panel-market" role="tabpanel" aria-labelledby="tab-market" hidden>
-      <div class="section-heading"><h2>市场数据 MD</h2><button id="market-reload" type="button" class="secondary">重新读取缓存</button></div>
-      <p class="notice">来源与模拟标记见各项。真实模式经 AKShare 获取；黄金为上海黄金交易所 Au99.99（日线，元/克），白银为 Ag(T+D) 延期交收合约（日线，元/千克）。两者不是同一种合约，数值单位也不同；所有行情均非实时。默认模拟行情为虚构样例，不代表市场报价。缓存有效仅表示最近获取；只有手动刷新才会获取新记录。</p>
-      <p id="market-status" role="status" aria-live="polite"></p><div id="market-list" class="market-grid"></div>
+      <div class="heading"><div><h1>市场数据</h1><p>历史日线与基金净值 · 非实时报价</p></div><div class="actions"><button class="secondary" id="market-reload" aria-label="重新读取缓存" title="重新读取缓存">{{ icon('reload') }}<span>重新读取缓存</span></button></div></div>
+      <p class="notice">{{ icon('info') }}<span>进入本页或重新读取只查看本地缓存。手动刷新会请求行情提供器，AI 助手查询时也可能获取缺失或过期的行情。模拟数据仅供演示。</span></p>
+      <p id="market-status" role="status" aria-live="polite"></p><div id="market-list"></div>
     </section>
-
-    <footer>SP 保存当前有效状态；CA 保存原始对话和历史依据；MD 保留来源与数据时间。仅供课程演示。</footer>
   </main>
+  <dialog id="about-dialog" aria-label="关于本地数据">
+    <h2>本地存储与隐私</h2><p>财务档案（SP）、历史记录（CA）与行情缓存（MD）存储在本机。请勿在共享设备或公共网络上开放服务。</p>
+    <p>发送、重试和归档可能向外部模型提供档案、对话和工具结果并产生费用。请勿输入密钥等敏感信息。尚未实现交易和收益预测。</p>
+    <div class="actions"><a href="{{ url_for('pages.health') }}">健康检查</a><button data-close>关闭</button></div>
+  </dialog>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title">
     <h2 id="confirm-title"></h2><p id="confirm-text" class="preserve-text"></p>
     <form method="dialog" class="actions"><button value="cancel" class="secondary" autofocus>取消</button><button value="confirm">确认</button></form>

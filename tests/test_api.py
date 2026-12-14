@@ -45,6 +45,12 @@ class APITests(StorageCase):
         self.assertEqual(saved["debt"], "0.00")
         self.assertIsNone(saved["cash"])
         self.assertEqual(saved["holdings"][0]["quantity"], "1.23456789")
+        bad_holding = dict(changes[-1]["holding"], quantity="1.111111111")
+        invalid = self.client.patch("/api/profile", json={"expected_version": 1, "changes": [
+            {"op": "set_holding", "holding": bad_holding}
+        ]})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("持仓数量：最多支持 8 位有效小数", invalid.json["error"]["message"])
         conflict = self.client.patch("/api/profile", json={"expected_version": 0, "changes": budget("999")})
         self.assertEqual(conflict.status_code, 409)
         self.assertEqual(conflict.json["error"]["code"], "version_conflict")

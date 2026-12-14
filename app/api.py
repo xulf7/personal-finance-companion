@@ -84,6 +84,11 @@ def private_response(result):
     return result
 
 
+@api.get("/dashboard")
+def dashboard():
+    return response(store().dashboard())
+
+
 @api.get("/profile")
 def get_profile():
     return response(store().get_profile())
