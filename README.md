@@ -33,15 +33,22 @@ MIS2001 小组项目：结合个人财务档案、历史决策与市场数据的
 
 本轮在 Windows、Python **3.11.5**、SQLite **3.42.0**、Flask **3.1.1**、AKShare **1.20.18** 上验证。建议先使用 Python 3.11；其他 Python 版本尚未验证。`sqlite3` 随 Python 提供。
 
-在 VS Code 打开项目文件夹，选择自己已有的 Python 解释器，在项目根目录新建终端。环境名称不限，不强制创建 Conda 或虚拟环境；用下面命令确认终端实际使用的解释器：
+首次使用可在 Windows PowerShell 中克隆仓库并创建独立环境。以下假定 `python` 指向 Python 3.11。
+
+```powershell
+git clone https://github.com/xulf7/personal-finance-companion.git
+Set-Location personal-finance-companion
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+如果 PowerShell 限制激活脚本，可跳过激活，在项目根目录将下文命令开头的 `python` 换成 `.\.venv\Scripts\python.exe`。已有兼容环境也可直接使用。在 VS Code 打开项目文件夹，选择对应解释器并新建终端，先核对环境。
 
 ```powershell
 python -c "import sys, sqlite3; print(sys.executable); print(sys.version); print(sqlite3.sqlite_version)"
-python -c "from importlib.metadata import version; print(version('Flask'))"
-python -m pip show akshare
 ```
 
-若缺少依赖或需要对齐版本，再执行安装；已有兼容版本时不要批量升级环境：
+新环境按以下命令安装依赖。已有环境仅在缺少依赖或需要对齐版本时安装。
 
 ```powershell
 python -m pip install -r requirements.txt -c constraints.txt
@@ -53,9 +60,10 @@ python -m pip install -r requirements.txt -c constraints.txt
 
 这是一份已验证平台的版本快照，不是跨平台或带文件哈希的完整锁文件。colorama、mini-racer 保留 Windows 条件；Linux 专有依赖尚未验证和锁定，其他 Python/操作系统也尚未验证。新增直接依赖或调整版本后，应重新核对依赖链和约束，并运行项目测试。安装前可用 `python -m pip install --dry-run -r requirements.txt -c constraints.txt` 查看是否会调整已有包，存在冲突时先检查影响或使用独立环境，不批量升级。
 
-启动本地开发服务：
+首次运行或取得新迁移后先初始化数据库，再启动本地开发服务。虚构数据和模拟行情可按[演示步骤](#初始化与虚构演示)另行生成，真实聊天需先完成[百炼配置](#百炼模型聊天与连通检查t05)。
 
 ```powershell
+python -m flask --app app:create_app init-db
 python run.py
 ```
 
@@ -173,7 +181,7 @@ python -m flask --app app:create_app init-db
 python -m flask --app app:create_app seed-demo
 ```
 
-`init-db` 首次创建 `runtime/data/app.sqlite3` 和版本 0 的空 SP（金额未知）；当前数据库**结构版本为 6**。重复执行不清库或覆盖数据。已有库升级前在 `runtime/backups/` 自动备份，再顺序执行待应用迁移：002 建立 MD，003 新增聊天请求表，004 新增归档状态及候选来源去重，005 扩展 MD 以支持 commodity/spot_price 贵金属行情；迁移复制原 MD 目录与缓存，保留 SP/CA/T05 数据；无需迁移时不备份。未知结构、较新版本或被改写的迁移会报错并保留数据，不要删库重建。详情见 [数据模型与迁移说明](docs/DATA_MODEL.md)。
+`init-db` 首次创建 `runtime/data/app.sqlite3` 和版本 0 的空 SP（金额未知）；当前数据库**结构版本为 6**。重复执行不清库或覆盖数据。已有库升级前在 `runtime/backups/` 自动备份，再顺序执行待应用迁移：002 建立 MD，003 新增聊天请求表，004 新增归档状态及候选来源去重，005 扩展 MD 以支持 commodity/spot_price 贵金属行情，006 增加目标已存金额和月投入；迁移复制原 MD 目录与缓存，保留 SP/CA/T05 数据；无需迁移时不备份。未知结构、较新版本或被改写的迁移会报错并保留数据，不要删库重建。详情见 [数据模型与迁移说明](docs/DATA_MODEL.md)。
 
 `seed-demo` 只填充明确标注的**虚构数据**：投资预算 CNY 500.00 → 用户提出 800.00 → 创建候选 → 明确确认后 SP 为 800.00；保留原始消息、旧预算摘要、修改原因、Overview，另有 1000.00 的待确认候选。摘要由代码明确写入，不是模型生成。
 
@@ -332,12 +340,12 @@ python -B -m unittest discover -s tests -v
 沿用上文外部密钥配置和 `python run.py`，无需另建工具配置。模型可直接回答当前预算，也可通过 SDK Chat Completions 的 tools/tool_calls 选择以下工具；协议参考 [OpenAI 官方文档](https://developers.openai.com/api/docs/guides/function-calling) 和 [百炼 Function Calling](https://help.aliyun.com/zh/model-studio/qwen-function-calling)。普通文本、T07 JSON 归档和连通检查继续复用同一 SDK 模块。
 
 - `search_history`：1–80 字关键词仅匹配摘要各类别数组内的正文条目，不匹配固定JSON字段名；字面、不区分英文大小写匹配，先筛正文再取最多5条，每个相同会话/覆盖范围只选最新摘要版本。可找到 Overview 未收录的历史，不是全文语义检索；返回有长度限制的摘录、会话 ID、摘要 ID/版本/覆盖序号。找不到就明确无匹配。历史计划不等于当前状态。
-- `query_market`：仅当前目录完整资产 ID 和支持的指标；不明确时先询问。沿用 MD.query：有效缓存优先，过期或缺失才获取；聊天不提供强制刷新参数。默认 mock；真实模式仍按上文设置 MD_PROVIDER_ID 并重启。结果保留单位、币种、来源、数据时间、获取/过期时间、模拟标记及错误。fresh 只代表近期获取，股票/指数/贵金属为历史日线，基金为正式净值，均不是实时行情。贵金属黄金为 Au99.99 现货实盘品种（CNY/克），白银为 Ag(T+D) 延期交收合约（CNY/千克）；这两者合约与单位不同，不可直接比较数值大小。可识别的上游 HTTP429 单独标记 rate_limit；未提供状态码的错误只报告获取失败，不猜原因。
+- `query_market`：支持名称、代码或完整资产 ID 与指标，可指定 30、90 或 365 日区间；不明确时先询问。沿用 MD.query：有效缓存优先，过期或缺失才获取；聊天不提供强制刷新参数。默认 mock；真实模式仍按上文设置 MD_PROVIDER_ID 并重启。结果保留单位、币种、来源、数据时间、获取/过期时间、模拟标记及错误。fresh 只代表近期获取，股票/指数/贵金属为历史日线，基金为正式净值，均不是实时行情。贵金属黄金为 Au99.99 现货实盘品种（CNY/克），白银为 Ag(T+D) 延期交收合约（CNY/千克）；这两者合约与单位不同，不可直接比较数值大小。可识别的上游 HTTP429 单独标记 rate_limit；未提供状态码的错误只报告获取失败，不猜原因。
 - `calculate_savings`：固定月存入，不计收益、通胀、费用或汇率。差额=max(目标−已存,0)，月数=向上取整(差额/月存入)。已达标为 0 个月，差额>0且月存入为0时无法达成；未知输入提示缺项，币种不一致不换汇。金额复用两位 Decimal 文本。按目标 ID 读取 target_amount、saved_amount 和 monthly_contribution。自由情景可引用总体储蓄预算，不用现金或 investment_budget 代替目标储蓄。模型理解情景、倍率和币种，工具只校验契约并计算；情景不写入 SP。
 
 储蓄结果由后端固定说明具体缺项、币种冲突或零存入原因，区分“无法给出月数”和“已达标，0个月”。单独计算时，原计划或假设无法给出月数就用后端说明保护预览和最终回复，进度、差额、存入次数、最低月投入和可计算的另一方案仍单独展示；历史实际命中records或行情返回可展示data时（包括明确标注为过期的缓存），才保留其他回答和依据，独立显示“储蓄计算（后端结果）”。空历史、行情失败无数据及因上限跳过均不算可用结果，可另附固定无结果提示。同一次提问可比较多个目标及同一目标的不同月投入。后端按目标分组，每个计划只展示一次，等于原投入的假设并入原计划。补齐自由情景的缺项后仅替换对应结果。后端不解析原话或按关键词过滤模型回复。
 
-默认最多 3 轮工具、总共 4 次工具执行（含无效调用），最多 4 次模型请求（为参数纠错后的联合分析留一轮）；Config.CHAT_TOOL_ROUNDS 允许1–4，CHAT_TOOL_CALLS允许1–8，可由应用配置覆盖。达到预算后用 tool_choice=none 请求最终文本，若模型仍请求工具则本轮失败。每次参数最多4000字符、单项结果最多6000字符；含中间消息的序列化上下文最多 CHAT_CONTEXT_CHARS+32000（默认48000）字符，超出明确失败而非删掉当前问题。结果或参数无效、查询失败会送回结构化错误，并在最终回复附工具提示，防止遗漏失败状态。历史/行情结果另附后端生成的“工具依据”，准确列出来源ID，或数值、单位、日期、模拟标记和缓存状态，便于核对模型措辞。用量仅累加每轮都提供的同名 token 字段，不估算缺失轮次；多轮会增加等待和费用。工具没有 SP、摘要、候选的写权限，只有 MD 正常缓存更新会写行情表。
+默认最多 3 轮工具、总共 4 次工具执行（含无效调用），最多 4 次模型请求（为参数纠错后的联合分析留一轮）；Config.CHAT_TOOL_ROUNDS 允许1–4，CHAT_TOOL_CALLS允许1–8，可由应用配置覆盖。达到预算后用 tool_choice=none 请求最终文本，若模型仍请求工具则本轮失败。每次参数最多4000字符、单项结果最多6000字符；含中间消息的序列化上下文最多 CHAT_CONTEXT_CHARS+32000（默认48000）字符，超出明确失败而非删掉当前问题。结果或参数无效、查询失败会送回结构化错误，未解决的问题在最终回复中附工具提示。历史/行情结果另附后端生成的“工具依据”，准确列出来源ID，或数值、单位、日期、模拟标记和缓存状态，便于核对模型措辞。用量仅累加每轮都提供的同名 token 字段，不估算缺失轮次；多轮会增加等待和费用。工具没有 SP、摘要、候选的写权限，只有 MD 正常缓存更新会写行情表。
 
 建议使用上文 `runtime/tests` 隔离副本演示（不要在真实个人档案上试）：
 

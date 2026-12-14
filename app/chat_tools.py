@@ -107,6 +107,24 @@ def _supersedes(old, new):
     return True
 
 
+def _free_fields(args):
+    """仅用明确给出的金额、币种或 SP 引用识别自由方案，不用缺省值猜测。"""
+    if len(args) not in (2, 3) or not args.keys() <= {"target", "saved", "monthly"}:
+        return None
+    fields = []
+    for field, item in args.items():
+        exact_keys(item, ("source", "value", "currency", "goal_id"), "计算输入")
+        if item["source"] == "user":
+            if item["goal_id"] is not None or not isinstance(item["value"], str):
+                return None
+            fields.append((field, decimal_text(item["value"]), currency(item["currency"])))
+        elif item["source"] in ("sp_goal", "sp_savings_budget"):
+            fields.append((field, json.dumps(item, sort_keys=True)))
+        else:
+            return None
+    return frozenset(fields)
+
+
 class SavingsResults:
     """一次聊天内的计算依据，保留不同目标和不同月投入，按首次出现顺序展示。"""
     def __init__(self):
@@ -115,15 +133,26 @@ class SavingsResults:
         self.errors = {}
 
     def track_attempt(self, raw, outcome):
-        # 只清除同一目标、同一投入参数的旧错误。失败参数不用于推算金额。
         try:
             args = json_object(raw)
+            if "goal_id" not in args:
+                fields = _free_fields(args)
+                if fields and len(fields) == 2 and outcome.get("error"):
+                    self.errors[fields] = outcome["error"]["message"]
+                    return
+                if outcome.get("ok"):
+                    # 完整调用只消解唯一匹配的缺字段错误，其他方案继续受保护。
+                    matches = [key for key in self.errors
+                               if isinstance(key, frozenset) and fields and key < fields]
+                    if len(matches) == 1:
+                        self.errors.pop(matches[0])
+                    return
             uid = identifier(args.get("goal_id"))
             options = tuple((key, decimal_text(args[key])) for key in ("monthly_override", "monthly_reduction")
                             if key in args)
             key = (uid, options)
         except ValidationError:
-            key = ("invalid", len(self.errors), None)
+            key = object()  # 无法关联的错误各自保留，避免其他错误移除后复用编号
         if outcome.get("error"):
             self.errors[key] = outcome["error"]["message"]
         elif outcome.get("ok"):

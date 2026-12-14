@@ -155,6 +155,48 @@ class MultiSavingsTests(StorageCase):
         self.assertEqual(reply.count("月存入为零"), 1)
         self.assertIn("4 个月", reply)
 
+    def test_free_omitted_monthly_corrected(self):
+        partial = scenario()
+        del partial["monthly"]
+        for monthly, expected in (("1500", "6 个月"), ("0", "月存入为零")):
+            for streaming in (False, True):
+                with self.subTest(monthly=monthly, streaming=streaming):
+                    fixed = scenario(target="12000.00", monthly=monthly)
+                    reply = self.run_rounds([[tool_call("calculate_savings", partial, "bad")],
+                                             [tool_call("calculate_savings", fixed, "fixed")]],
+                                            streaming, "已补齐" if monthly == "1500" else "预计88个月")
+                    self.assertIn(expected, reply)
+                    self.assertNotIn("工具提示", reply)
+                    self.assertNotIn("88个月", reply)
+                    if monthly == "1500":
+                        self.assertIn("已补齐", reply)
+
+    def test_free_correction_preserves_independent_errors(self):
+        partial = scenario()
+        del partial["monthly"]
+        fixed = tool_call("calculate_savings", scenario(), "fixed")
+        for other, error in ((dict(goal_id="trip", monthly_override="1000"), "缺少 currency"),
+                             (dict(partial, saved=scenario(saved="100")["saved"]), "字段必须为")):
+            with self.subTest(other=other):
+                reply = self.run_rounds([[tool_call("calculate_savings", partial, "bad"),
+                                          tool_call("calculate_savings", other, "other")], [fixed]], True)
+                self.assertIn("6 个月", reply)
+                self.assertIn(error, reply)
+                self.assertNotIn("88个月", reply)
+                if "goal_id" in other:
+                    self.assertNotIn("字段必须为", reply)
+
+    def test_free_correction_requires_unambiguous_match(self):
+        first, second = scenario(), scenario()
+        del first["monthly"]
+        del second["saved"]
+        reply = self.run_rounds([[tool_call("calculate_savings", first, "first"),
+                                  tool_call("calculate_savings", second, "second")],
+                                 [tool_call("calculate_savings", scenario(), "complete")]])
+        self.assertIn("6 个月", reply)
+        self.assertIn("字段必须为", reply)
+        self.assertNotIn("88个月", reply)
+
     def test_failed_goal_arguments_protected_until_matching_correction(self):
         args = dict(goal_id="trip", monthly_override="1000")
         bad = tool_call("calculate_savings", args, "bad")
