@@ -233,6 +233,19 @@ def market_result(value):
     return response(value)
 
 
+@api.post("/market/search")
+def market_search():
+    value = body("query", "kind")
+    return response(market().search(value["query"], value["kind"]))
+
+
+@api.post("/market/history")
+def market_history():
+    value = body("asset_id", "metric", "days", "refresh")
+    return market_result(market().history(value["asset_id"], value["metric"], value["days"],
+                                          refresh=value["refresh"]))
+
+
 @api.get("/market/cache")
 def cache():
     keys = ("asset_id", "metric")

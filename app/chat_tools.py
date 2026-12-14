@@ -77,10 +77,20 @@ def references(name, result):
                 for r in result.get("records", [])]
     if name == "query_market" and result.get("data"):
         quote = result["data"]
-        return [f"{result['asset']['display_name']}：{quote['value']} {result['display_unit']}；"
+        history = result.get("history")
+        detail = ""
+        if history:
+            detail = "区间有效点不足，不能计算变化。"
+            if history["count"] >= 2:
+                first, last = history["first"], history["last"]
+                percent = history["percent"] + "%" if history["percent"] is not None else "起点为零，涨跌幅不可用"
+                detail = (f"{first['date']}（{first['value']}）至 {last['date']}，"
+                          f"变化 {history['change']} {result['display_unit']}，{percent}。")
+        basis = "不复权收盘 · " if result["asset"]["asset_type"] == "stock" and not quote["is_simulated"] else ""
+        return [f"{result['asset']['display_name']}：{basis}{quote['value']} {result['display_unit']}；"
                 f"数据时间 {quote['data_time']}；来源 {quote['provider_id']}；"
                 f"{'模拟' if quote['is_simulated'] else '真实行情/历史日线'}；"
-                f"缓存 {result['cache_status']}，刷新 {result['refresh_status']}；获取时间 {quote['fetched_at']}。"]
+                f"缓存 {result['cache_status']}，刷新 {result['refresh_status']}；获取时间 {quote['fetched_at']}。{detail}"]
     return []
 
 
@@ -101,15 +111,19 @@ class ChatTools:
                                "required": required, "additionalProperties": False}}}
         amount = {"type": ["string", "null"], "maxLength": 100,
                   "description": "币种基本单位非负十进制文本，最多2位有效小数；未知用null，零用\"0\"。不带符号、千分位或倍率。"}
-        # 资产目录随应用配置变化，列目录不联网、不读数据库。
-        catalog = self.market.list_assets()
         return [
             tool("search_history", "关键词字面匹配本地历史摘要，包括Overview未收录的历史。返回归档时的事实/理由及来源，不能代表当前SP。",
                  {"keyword": {"type": "string", "minLength": 1, "maxLength": 80},
                   "limit": {"type": "integer", "minimum": 1, "maximum": 5}}, ["keyword", "limit"]),
-            tool("query_market", "仅查询当前目录，遵循缓存规则。资产不明确先询问，不猜短代码。回答必须注明来源、数据时间、单位、模拟/过期状态；非实时行情。贵金属仅返回上海黄金交易所历史日线；Au99.99为CNY/克，Ag(T+D)为CNY/千克且属于延期交收合约。两者不可直接比较名义数值，不据此推荐买入或卖出。目录：" + json.dumps(catalog, ensure_ascii=False),
-                 {"asset_id": {"type": "string", "enum": [a["asset_id"] for a in catalog]},
-                  "metric": {"type": "string", "enum": ["price", "nav", "index_level", "spot_price"]}}, ["asset_id", "metric"]),
+            tool("query_market", "按原文资产简称或代码查最新行情或区间变化；每项资产调用一次。"
+                 "query只填中文名称或代码，kind仅在类别明确时传。裸代码不得猜类别，存在候选先请用户澄清。"
+                 "days为自然日，月30、三个月90、一年365。仅问最新时省略。模拟模式仅有DEMO001及黄金白银。"
+                 "也可用已验证的asset_id和metric代替query及kind，不可编造ID。",
+                 {"query": {"type": "string", "maxLength": 80},
+                  "kind": {"type": "string", "enum": ["stock", "fund", "index", "commodity"]},
+                  "days": {"type": "integer", "enum": [30, 90, 365]},
+                  "asset_id": {"type": "string", "maxLength": 100},
+                  "metric": {"type": "string", "enum": ["price", "nav", "index_level", "spot_price"]}}, []),
             tool("calculate_savings", "Python计算固定月存入、不计收益/通胀的储蓄目标。必须调用此工具计算月数。"
                  "每项输入用source指定user（用户明确给出的情景）、sp_goal（目标金额取已确认goal_id）、sp_savings_budget（月存入取SP储蓄预算）。"
                  "SP没有已存目标金额字段，不能把现金或投资预算当作已存款/月储蓄。缺失不猜，用user的value=null,currency=null。"
@@ -183,27 +197,51 @@ class ChatTools:
                 "notice": "归档时的历史摘要摘录，不是当前状态。当前值以已确认SP为准；未确认计划不代表已生效。"}
 
     def query_market(self, args):
-        exact_keys(args, ("asset_id", "metric"), "行情查询")
-        asset_id = text(args["asset_id"], "资产标识", 100)
-        metric = text(args["metric"], "指标", 30)
-        # 目录和指标由MDService验证，不能让模型选择其他提供器或任意URL。
-        result = self.market.query(asset_id, metric)
+        args = dict(args)
+        days = args.pop("days") if "days" in args else None
+        if days is not None and (type(days) is not int or days not in (30, 90, 365)):
+            raise ValidationError("仅支持30、90、365自然日")
+        if "query" in args:
+            kind = args.pop("kind", "")
+            exact_keys(args, ("query",), "行情查询")
+            query = text(args["query"], "资产名称或代码", 80)
+            matches = self.market.search(query, kind)
+            if matches["exact"] != 1 or (not kind and query.isdecimal() and matches["unavailable"]):
+                return {"ok": False, "candidates": matches["items"][:6],
+                        "unavailable": matches["unavailable"],
+                        "message": "未唯一匹配。请用户确认资产类别与名称，不要猜测或自行选择候选。"}
+            asset = matches["items"][0]
+            asset_id, metric = asset["asset_id"], asset["metrics"][0]["metric"]
+        else:
+            exact_keys(args, ("asset_id", "metric"), "行情查询")
+            asset_id = text(args["asset_id"], "资产标识", 100)
+            metric = text(args["metric"], "指标", 30)
+            asset = self.market.asset(asset_id, metric).describe()
+        if days:
+            result = self.market.history(asset_id, metric, days)
+            result["history"].pop("points")
+        else:
+            result = self.market.query(asset_id, metric)
         if result["error"]:
             code = result["error"]["code"]
             result = {**result, "error": {"code": code if code in {
                 "provider_error", "invalid_response", "rate_limit", "older_data", "cache_changed", "clock_error"} else "provider_error",
                 "message": "上游限流，本次未取得新数据。" if code == "rate_limit" else "本次未取得新数据；有旧值时仅供带状态参考。"}}
-        asset = next(a for a in self.market.list_assets() if a["asset_id"] == asset_id)
         definition = asset["metrics"][0]
         unit = {"currency_per_share": f"{definition['currency']}/股",
                 "currency_per_unit": f"{definition['currency']}/份", "points": "点",
                 "cny_per_gram": "CNY/克", "cny_per_kg": "CNY/千克"}[definition["unit"]]
-        notice = "必须注明数据时间、来源、单位和模拟/过期状态；fresh仅指缓存最近获取，绝非实时行情。"
+        notice = "仅日期为中国市场源日期，不标UTC。必须注明数据时间、来源、单位和模拟/过期状态；fresh仅指缓存最近获取，绝非实时行情。"
+        if days:
+            notice += "仅按history首尾有效日期解释变化，percent单位为%，null不可计算；变化不等于实际投资收益。"
+        if asset["asset_type"] == "stock":
+            notice += "股票按不复权收盘价。"
         if asset["asset_type"] == "commodity":
             if result["data"]:
                 notice += ("本次为虚构模拟样例，不是交易所实际价格。" if result["data"]["is_simulated"]
                            else "本次为真实历史日线（非模拟、非实时），来源 AKShare / 上海黄金交易所，按 data_time 报收盘价。")
             notice += "贵金属数据为上海黄金交易所历史日线收盘口径，不是实时价；Ag(T+D)是白银延期交收合约，不设到期日，有保证金和延期补偿费收付，不等同于所有现货白银报价。黄金按元/克、白银按元/千克报价，不能直接比较名义价格。"
+        asset.update(provider_id=self.market.provider_id, is_simulated=self.market.is_simulated)
         return {"ok": result["data"] is not None, "asset": asset, **result,
                 "display_unit": unit, "notice": notice}
 
