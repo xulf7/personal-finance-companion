@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
   <script defer src="{{ url_for('static', filename='market.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='memory.js') }}"></script>
   <script defer src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
 <body data-api-root="{{ request.script_root }}/api">
@@ -27,7 +28,7 @@
   <main>
     <p id="app-status" role="status" aria-live="polite"></p>
     <section id="panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
-      <div class="heading"><div><h1>财务总览</h1><p id="snapshot">正在读取已确认档案…</p></div><div class="actions"><button data-go="profile" class="secondary">{{ icon('edit') }}编辑档案</button><button data-go="chat">{{ icon('spark') }}问 AI 助手</button></div></div>
+      <div class="heading"><div><h1>财务总览</h1><p id="snapshot">正在读取已确认档案…</p></div><div class="actions"><button class="secondary" id="show-memories">{{ icon('archive') }}财务记忆</button><button data-go="profile" class="secondary">{{ icon('edit') }}编辑档案</button><button data-go="chat">{{ icon('spark') }}问 AI 助手</button></div></div>
       <p id="dashboard-status" role="status" aria-live="polite"></p>
       <div id="dashboard-content" hidden>
         <div class="top-grid">
@@ -57,11 +58,13 @@
           <article class="card metric"><i>{{ icon('card') }}</i><div><p>当前负债</p><b id="dash-debt"></b></div></article>
           <button class="card metric" data-go="changes"><i>{{ icon('check') }}</i><span>待确认变更<b id="dash-pending"></b></span>{{ icon('next') }}</button>
         </div>
+        <p id="allocation-note" hidden class="feedback warning"></p>
         <div class="lists">
           {% for area, title, glyph in [('goals','财务目标','goal'),('holdings','持仓明细','case')] %}
           <article class="card">
             <div class="section-heading"><h2>{{ icon(glyph) }}{{ title }}</h2><button class="quiet" data-go="profile" data-area="{{ area }}">管理{{ icon('next') }}</button></div>
             <div id="dash-{{ area }}"></div>
+            {% if area=='goals' %}<p class="hint plan-rule">按北京时间下月 1 日起每月 1 日存入，含截止日。不计收益、通胀、费用或汇率变化。</p>{% endif %}
           </article>
           {% endfor %}
         </div>
@@ -92,6 +95,7 @@
           <article class="card" id="area-{{ kind }}s" tabindex="-1">
             <div class="section-heading"><h2>{{ icon(glyph) }}{{ title }}</h2><button id="{{ kind }}-add" type="button" class="secondary">{{ icon('plus') }}新增{{ '目标' if kind=='goal' else '持仓' }}</button></div>
             <div id="{{ kind }}s"></div>
+            {% if kind=='goal' %}<p class="hint">已储蓄与月投入按目标币种填写，留空表示未知。目标月投入是储蓄预算的分配，不重复扣减。修改后保存，在总览查看最新进度。</p>{% endif %}
             {% if kind=='holding' %}<p class="hint">数量最多八位小数，单位成本最多两位小数。持仓不按行情估值。</p>{% endif %}
           </article>
           {% endfor %}
@@ -109,6 +113,7 @@
         </aside>
         <div class="thread">
           <div class="thread-head"><h2 id="conversation-name">AI 助手</h2><button class="secondary" id="chat-reload" aria-label="重新读取会话" title="重新读取会话">{{ icon('reload') }}<span>重新读取会话</span></button><button id="memory" class="secondary">{{ icon('archive') }}归档与摘要</button></div>
+          <p id="auto-status" role="status"></p>
           <p id="chat-status" role="status" aria-live="polite"></p>
           <div id="messages" tabindex="0" aria-label="对话记录"></div>
           <form id="message-form">
@@ -127,6 +132,9 @@
       <dialog id="archive-dialog" aria-label="归档与摘要">
         <div class="section-heading"><h2>归档与摘要</h2><button class="quiet" data-close>关闭</button></div>
         <p class="hint">归档将调用外部模型，可能计费。候选需确认后才生效。</p>
+        <label class="auto-option"><input type="checkbox" id="auto-archive">离开对话时自动归档（可能计费）</label>
+        <p class="hint">仅此浏览器。切换会话或离开助手时，新增完整轮次可能发送给外部模型。关闭后不再发起，已发出的请求仍可能完成。</p>
+        <button id="chat-memories" class="quiet">查看财务记忆 ›</button>
         <p id="archive-result" role="status"></p>
         <button id="archive-generate" disabled>生成归档摘要</button>
       <p id="archive-status" role="status" aria-live="polite">选择会话后检查可归档范围。</p>
@@ -161,6 +169,10 @@
       <p class="notice market-help">{{ icon('info') }}<span>进入本页或重新读取只查看本地缓存。搜索可能加载代码表。查看走势或 AI 助手查询时可能获取缺失或过期的行情，手动刷新会请求提供器。模拟数据仅供演示。</span></p>
     </section>
   </main>
+  <dialog id="memory-view" aria-labelledby="memory-title">
+    <div class="section-heading"><h2 id="memory-title">{{ icon('archive') }}财务记忆</h2><button class="secondary" data-close>关闭</button></div>
+    <div id="memory-body"></div>
+  </dialog>
   <dialog id="about-dialog" aria-label="关于本地数据">
     <h2>本地存储与隐私</h2><p>财务档案（SP）、历史记录（CA）与行情缓存（MD）存储在本机。请勿在共享设备或公共网络上开放服务。</p>
     <p>发送、重试和归档可能向外部模型提供档案、对话和工具结果并产生费用。请勿输入密钥等敏感信息。尚未实现交易和收益预测。</p>

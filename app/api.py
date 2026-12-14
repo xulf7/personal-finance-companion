@@ -186,6 +186,11 @@ def archive_retry(conversation_id, archive_id):
     return response(ArchiveService.from_app(current_app).generate(conversation_id, retry_id=archive_id))
 
 
+@api.get("/memories")
+def recent_memories():
+    return response(store().recent_memories())
+
+
 @api.get("/overview")
 def overview():
     return response(store().get_overview())
@@ -193,14 +198,20 @@ def overview():
 
 @api.get("/profile-changes")
 def changes():
-    service = store()
-    rows = service.list_changes()
-    archives = service.change_archive_ids()
-    for row in rows:
-        row['archive_id'] = archives.get(row['id'])
-        row["source_conversation"] = service.get_conversation(row["conversation_id"])
-        row["source_message"] = service.get_message(row["source_message_id"])
-    return response(rows)
+    return response(store().change_views())
+
+
+@api.get("/memories/<kind>")
+def memory_page(kind):
+    if request.args:
+        if set(request.args) != {"before", "last_id"} or any(len(request.args.getlist(k)) != 1 for k in request.args):
+            raise ValidationError("请使用完整分页游标")
+    return response(store().memory_page(kind, request.args.get("before"), request.args.get("last_id")))
+
+
+@api.get("/memories/summaries/<summary_id>/messages")
+def summary_messages(summary_id):
+    return response(store().summary_messages(summary_id))
 
 
 @api.post("/profile-changes/<change_id>/confirm")

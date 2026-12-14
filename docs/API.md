@@ -20,6 +20,14 @@
 
 MD 刷新尝试失败属于结构化业务结果，HTTP 仍为 200；调用方必须查看内层 `refresh_status` 和 `error`，不能只检查 HTTP 成功。
 
+## 目标计划与财务记忆
+
+- `set_goal.goal` 沿用 id、name、currency、target_amount、target_date，新增可省略的 saved_amount、monthly_contribution，均使用目标币种的两位十进制文本。省略保留旧值，null 清空。已有进度时先清空并保存，再改币种。
+- `GET /api/dashboard` 的 plans 按目标 ID 索引，含 as_of（北京时间日期）、inputs、gap、progress（百分数文本）、months、months_text（大整数展示用）、projected_date、deposits、minimum_monthly、status、due_status。下月 1 日起每月 1 日投入，含截止日。差额下限为零，月数向上取整，最低月投入向上取整到分。不计收益、通胀、费用、汇率。未知或无法推算的值为 null，已达标为 0 个月。due_status 取 no_deadline、unknown、reached、expired、no_deposit、on_track 或 shortfall。allocated_monthly 为基础币种未明确达标目标的已知月投入合计（基础币种未知时为 null），over_budget 为该合计超出总体储蓄预算的金额，无确证超支为 null。
+- `calculate_savings` 传 `{"goal_id":"trip"}` 读取确认目标。另传 currency 和 monthly_override 或 monthly_reduction 之一（十进制文本）比较假设，返回 scenario 与 difference_months（假设减原计划），不写档案。
+- 归档模型新增操作 `{"op":"create_goal","values":{"name":"旅行","currency":"CNY"}}` 和 `{"op":"update_goal","goal_id":"trip","name":"旅行","values":{"saved_amount":"4500"}}`。新建由服务生成 ID，修改按原 ID 和唯一名称核对，补齐未改字段后存成 set_goal。批次按目标 ID 合并，冲突字段拒绝整批。
+- `GET /api/memories` 返回最近 12 份摘要（含 title、conversation_id、消息序号范围和 content）。新增 `GET /api/memories/summaries` 和 `GET /api/memories/changes` 返回 `{items,next}`，每页 12 条，分别按 created_at 和 COALESCE(processed_at,created_at) 倒序，同时间按 id 倒序。下一页传 next 中的 before 和 last_id，next 为 null 时结束。`GET /api/memories/summaries/<summary_id>/messages` 仅读取对应范围的用户原文与序号。自动归档复用原 GET 状态、POST 指定范围接口，只在浏览器主动开启后离开会话时触发。
+
 ## 财务总览
 
 `GET /api/dashboard` 在同一只读事务中返回 `data`。不读取密钥，不触发模型、归档或外部行情。未就绪数据库沿用 503，读取失败不提供零值替代。
@@ -87,7 +95,7 @@ PATCH 示例（虚构修改，需使用实际读取到的版本）：
 
 按[百炼兼容接口](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/)检查 finish_reason。文本须为 stop，工具须为 tool_calls 且参数能解析为 JSON 对象，允许末尾独立的空 choices 用量块。length、缺少标记、异常断流或不完整调用均不执行该轮工具、不保存部分回答。普通聊天、重试和归档同样校验完成标记。
 
-模型失败或回复保存失败仍可返回 HTTP 200 的 turn，必须检查 status/error，不能把 HTTP 成功当聊天成功。failed 保留原文且不存假助手消息；save_failed 明确“已取得模型回复但未保存”，重试可能再次计费。若处理状态也无法保存，则返回 503/chat_storage_failed，须重读会话确认，不反复发送。T08 工具版默认占用510秒，未到期同请求不再调用；过期后必须明确重试，新 attempt_id 阻止迟到旧回复覆盖。没有自动重试、后台恢复或精确的外部计费一次性保证。
+模型失败或回复保存失败仍可返回 HTTP 200 的 turn，必须检查 status/error，不能把 HTTP 成功当聊天成功。failed 保留原文且不存假助手消息；save_failed 明确“已取得模型回复但未保存”，重试可能再次计费。若处理状态也无法保存，则返回 503/chat_storage_failed，须重读会话确认，不反复发送。T08 工具版默认占用570秒，未到期同请求不再调用；过期后必须明确重试，新 attempt_id 阻止迟到旧回复覆盖。没有自动重试、后台恢复或精确的外部计费一次性保证。
 
 上下文为后端固定 system、精简 SP、可选最新 Overview、当前会话近期消息与本次问题；限制和配置见 README。SP/Overview 以数据消息提供，不提升为 system，不混入其他会话原文。原有 SP/摘要/Overview/候选状态不因聊天改变。模型异常不记录原始响应或认证信息，输出密钥会替换脱敏；文本用 textContent 渲染，不作为 HTML。
 
@@ -107,13 +115,13 @@ PATCH 示例（虚构修改，需使用实际读取到的版本）：
 {"target":{"source":"user","value":"12000","currency":"CNY","goal_id":null},"saved":{"source":"user","value":"3000","currency":"CNY","goal_id":null},"monthly":{"source":"user","value":"1500","currency":"CNY","goal_id":null}}
 ```
 
-source=user仅表示用户明确情景，value为基本单位十进制字符串或null，currency为三位大写币种或null，goal_id必须null。source=sp_goal仅用于target，提供goal_id、value/currency必须null；source=sp_savings_budget仅用于monthly，其余三字段必须null。后端读取当前SP，不信任模型伪造SP值；没有目标已存字段，saved只接受用户输入，不能默认为现金。输出status为calculated/reached/unreachable/missing_input/currency_mismatch；未知不作零，币种不同不计算，不计收益或换汇，已达标无需月存入也返回0个月。
+source=user仅表示用户明确情景，value为基本单位十进制字符串或null，currency为三位大写币种或null，goal_id必须null。source=sp_goal仅用于target，提供goal_id、value/currency必须null；source=sp_savings_budget仅用于monthly，其余三字段必须null。后端读取当前SP，不信任模型伪造SP值；该三对象模式下 saved 只接受用户输入，不能默认为现金。输出status为calculated/reached/unreachable/missing_input/currency_mismatch；未知不作零，币种不同不计算，不计收益或换汇，已达标无需月存入也返回0个月。
 
-missing_input、currency_mismatch、unreachable表示工具正常执行但没有可用月数（months=null），并非模型/网络异常。后端根据结构化状态生成固定中文说明：列出缺少的具体金额/币种、币种不一致且不换汇，或尚有差额但月存入为零；不把这些情况显示为0个月。该说明通过原有message字段交给后续模型，不增加工具结果字段。最新计算无可用月数且没有其他可用结果时，最终assistant回复直接使用后端说明，不保存模型猜测的月数。其他结果是否可用复用来源提取逻辑：历史须有实际命中的records，行情须有可展示的data（包括标记为stale的旧缓存）；空结果、失败且无数据、因工具上限跳过均不算可用。确有可用历史或行情时保留模型回答和其他工具依据，另列“储蓄计算（后端结果）”；无匹配历史或无可用行情可追加固定提示。正常计算和已达标同样附后端确定结果；已达标明确为0个月。模型补齐参数再算时，以最后一次结构合法的计算结果为准，最终状态说明不累积已经解决的缺项。接口返回与聊天历史保存相同最终正文；原有最终回复事务、成功重放、模型失败与明确重试规则不变。
+missing_input、currency_mismatch、unreachable表示工具正常执行但没有可用月数（months=null），并非模型/网络异常。后端根据结构化状态生成固定中文说明：列出缺少的具体金额/币种、币种不一致且不换汇，或尚有差额但月存入为零；不把这些情况显示为0个月。该说明通过原有message字段交给后续模型，不增加工具结果字段。当前请求中任一保留的原计划或情景无可用月数且没有其他有效历史或行情来源时，最终assistant回复直接使用后端说明，不保存模型猜测的月数。按目标 ID 计算时分别说明可确定的进度、差额、截止前存入次数、最低月投入以及原计划和情景的预计时间。其他结果是否可用复用来源提取逻辑：历史须有实际命中的records，行情须有可展示的data（包括标记为stale的旧缓存）；空结果、失败且无数据、因工具上限跳过均不算可用。确有可用历史或行情时保留模型回答和其他工具依据，另列“储蓄计算（后端结果）”；无匹配历史或无可用行情可追加固定提示。正常计算和已达标同样附后端确定结果；已达标明确为0个月。每次请求独立收集同轮和跨轮结果。按目标 ID 分组，同档案版本内按实际月投入去重，保留各个独立方案。自由情景按结构化输入去重，补齐缺失值或纠正币种后替换匹配的无效结果。接口返回与聊天历史保存相同最终正文；原有最终回复事务、成功重放、模型失败与明确重试规则不变。
 
 所有对象拒绝多余字段、重复JSON键、错误类型/精度及非有限数值。每次参数最多4000字符，单项结果最多6000字符，工具后的序列化消息最多CHAT_CONTEXT_CHARS+32000字符。历史查询使用参数化SQL和json_each，仅对摘要各类别数组中的实际文本条目做字面子串匹配（英文不区分大小写，%和_不是通配符），不匹配JSON字段名，也不搜索其他会话原文。同会话/同覆盖范围仅选择最新版本；筛选正文后再按稳定倒序取limit条，不能先截取若干摘要再过滤。正文确实包含confirmed等词时仍可匹配。摘录优先含关键词的条目，最多500个正文字符/记录，带is_excerpt=true和原有来源标识，不承诺完整历史检索。
 
-默认2轮工具、4次执行（无效调用也占预算）、至多3次模型请求。用完后禁止继续调用，若仍返回工具则turn为failed/error.code=tool_limit，无伪造回复。未知工具/非法参数/工具异常返回结构化error给模型，最终文本附固定工具提示；行情失败有旧值时保留旧值、状态和错误。历史/行情成功结果在最终assistant文本追加后端生成的“工具依据”，不依赖模型转述来源、单位和状态的准确性；这是最终回复的一部分，非额外工具消息。MD可识别的HTTP429为rate_limit，其余无明确状态的错误不猜测限流。工具不写SP/CA，只允许MD正常缓存更新；失败重试可能重做工具和外部请求，成功重放始终读取最终已保存结果。usage为每轮都实际提供的同名字段之和，缺失轮次不估算。配置和演示见[README](../README.md#聊天工具与-mvp-演示t08)。
+默认3轮工具、4次执行（无效调用也占预算）、至多4次模型请求。用完后禁止继续调用，若仍返回工具则turn为failed/error.code=tool_limit，无伪造回复。未知工具/非法参数/工具异常返回结构化error给模型，最终文本附固定工具提示；行情失败有旧值时保留旧值、状态和错误。历史/行情成功结果在最终assistant文本追加后端生成的“工具依据”，不依赖模型转述来源、单位和状态的准确性；这是最终回复的一部分，非额外工具消息。MD可识别的HTTP429为rate_limit，其余无明确状态的错误不猜测限流。工具不写SP/CA，只允许MD正常缓存更新；失败重试可能重做工具和外部请求，成功重放始终读取最终已保存结果。usage为每轮都实际提供的同名字段之和，缺失轮次不估算。配置和演示见[README](../README.md#聊天工具与-mvp-演示t08)。
 
 ## 显式对话归档
 
@@ -133,7 +141,7 @@ missing_input、currency_mismatch、unreachable表示工具正常执行但没有
 
 归档仅创建pending候选，复用确认/拒绝流程。模型负责理解意图与规范化数值；后端检查单条候选的操作/字段/类型/精度/币种契约，以及本批已保存的user消息ID和完整原文引用，不从正文再次提取金额或意图。非法字段、金额、币种或来源仅跳过该候选，其他合法候选与摘要继续保存；整个响应或摘要结构/引用无效仍走失败流程。来源真实不等于模型语义正确，必须由用户在确认界面同时核对拟写值和原文。
 
-候选模型输出沿用 `{source_message_id,evidence,operations}`。仅支持set_finances和set_risk；金额为币种基本单位的十进制字符串或null，currency单独返回。例如CNY下“900，单位是万元”应由模型返回 `{"op":"set_finances","currency":"CNY","values":{"investment_budget":"9000000"}}`。后端不会从原文验证这次换算是否正确；会通过既有Decimal规则转为 `"9000000.00"` 待用户确认。金额字符串不能含符号、千分位、倍率或需要舍入的精度，不接受JSON数值；未知为null、零为 `"0"`。重复来源保留首个通过契约校验的候选（含无变化项），无变化字段过滤，数据库来源去重继续有效。
+候选模型输出沿用 `{source_message_id,evidence,operations}`。支持 set_finances、set_risk、create_goal 和 update_goal；金额为币种基本单位的十进制字符串或null，currency单独返回。例如CNY下“900，单位是万元”应由模型返回 `{"op":"set_finances","currency":"CNY","values":{"investment_budget":"9000000"}}`。后端不会从原文验证这次换算是否正确；会通过既有Decimal规则转为 `"9000000.00"` 待用户确认。金额字符串不能含符号、千分位、倍率或需要舍入的精度，不接受JSON数值；未知为null、零为 `"0"`。重复来源保留首个通过契约校验的候选（含无变化项），无变化字段过滤，数据库来源去重继续有效。
 
 模型输入只含本次完成轮次和精简确认SP，不扫描其他会话原文。摘要/Overview/合法候选一次提交，原始消息和SP不变；GET或普通聊天均不会自动归档。Overview部分覆盖和100来源保留规则见数据模型；历史memory_limit失败记录可按同一ID明确重试，无需改库。HTTP确认接口与版本、事务规则不变。
 
@@ -150,7 +158,7 @@ missing_input、currency_mismatch、unreachable表示工具正常执行但没有
 
 只有 pending 可进入 confirmed/rejected。重复确认 confirmed 或重复拒绝 rejected 返回原结果，不重复执行。拒绝后确认、确认后拒绝均为 409；基于旧 SP 版本的候选确认返回 version_conflict，仍保留待确认状态。浏览器确认前再次列出具体修改，成功后读取当前档案和候选状态；仅查看不处理候选。
 
-合并服务入口 `Store.confirm_change_batch(archive_id, change_ids)`；列表关联来自只读 `Store.change_archive_ids()`。change_ids为1–100个不重复标识，必须属于成功的同一归档批次；除幂等读取已确认集合外，必须恰好等于当前全部pending项。用户不想应用的项应先用原拒绝接口处理，再读取列表并提交余项。重复ID/跨批次为400，批次不存在404，状态或选择过时、同字段不同目标值为409/invalid_state，SP基准已变化为409/version_conflict。
+合并服务入口 `Store.confirm_change_batch(archive_id, change_ids)`；候选列表和记忆变更页保留 operations，另给 display_operations。目标更新提供归档基线与候选之间的 fields 差异（before/after），新增目标展示完整字段，基线缺失时 goal_snapshot 仅表示候选内容。change_ids为1–100个不重复标识，必须属于成功的同一归档批次；除幂等读取已确认集合外，必须恰好等于当前全部pending项。用户不想应用的项应先用原拒绝接口处理，再读取列表并提交余项。重复ID/跨批次为400，批次不存在404，状态或选择过时、同字段不同目标值为409/invalid_state，SP基准已变化为409/version_conflict。
 
 成功返回 `data:{archive_id,applied_version,changes,profile}`。changes为本次集合的已确认候选；profile是响应时读取的当前SP。相同字段/目标值合并去重，互不冲突字段一起通过原 `_apply` 更新，SP有效变化只增加一个版本，所有项获得相同applied_version。确认过程中任意写入失败则全部回滚。相同集合重复提交时若已确认且applied_version一致，返回已应用结果，不因SP后来变化再次覆盖；返回profile可能已被后续操作更新，历史结果以applied_version为准。单条接口不变，不自动重基准；已单条确认部分候选后，其余旧版本仍受保护。
 
@@ -203,4 +211,4 @@ missing_input、currency_mismatch、unreachable表示工具正常执行但没有
 
 ## 上手与检查
 
-初始化、演示、启动和隔离人工检查步骤统一见 [README](../README.md#网页使用)。结构版本为 5；001–004 保持原样，本轮新增 005 贵金属 MD 扩展迁移；无重置、清库、执行任意命令、注册登录或交易接口。
+初始化、演示、启动和隔离人工检查步骤统一见 [README](../README.md#网页使用)。结构版本为 6，001–005 保持原样，006 增加目标进度字段；无重置、清库、执行任意命令、注册登录或交易接口。

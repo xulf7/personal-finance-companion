@@ -1,9 +1,10 @@
 """聊天仅可调用的三个有限工具；模型参数是数据，不执行 SQL、代码或 URL。"""
 
 import json
-from decimal import Decimal, ROUND_CEILING, localcontext
+from decimal import Decimal
 
 from . import db
+from .goals import plan, savings
 from .config import Config
 from .errors import NotFound, ValidationError
 from .md import MDService
@@ -37,10 +38,139 @@ def failure(code, message):
     return {"ok": False, "error": {"code": code, "message": message}}
 
 
+def _goal_explanation(result, scenarios):
+    goal = result["goal"]
+    unit = goal["currency"]
+
+    def money(value):
+        return "未知" if value is None else f"{value} {unit}"
+
+    def forecast(plan):
+        if plan["months"] == 0:
+            return "已达标"
+        if plan["months"] is None:
+            if plan["gap"] is None:
+                return "目标金额或已存金额未知，无法计算进度、差额和月数"
+            return "月存入为零，无法达成" if plan["status"] == "unreachable" else "月投入未知，无法预计月数"
+        date = plan["projected_date"]
+        timing = {"on_track": "，预计按期", "shortfall": "，无法按期", "expired": "，已逾期",
+                  "no_deposit": "，无法按期"}.get(plan["due_status"], "")
+        return f"还需 {plan['months']} 个月" + (f"（预计 {date}）" if date else "") + timing
+
+    lines = [f"{goal['name']}（已确认档案 v{result['version']}）",
+             f"已存 {money(goal['saved_amount'])} / 目标 {money(goal['target_amount'])}"]
+    if result["progress"] is not None:
+        lines[-1] += f" · 进度 {result['progress']}%"
+    if result["gap"] is not None:
+        lines[-1] += f" · 剩余 {money(result['gap'])}"
+    if goal["target_date"]:
+        due = f"截止 {goal['target_date']}"
+        if result["status"] != "reached":
+            due += f" · 还有 {result['deposits']} 次计划存入机会"
+            if result["minimum_monthly"] is not None:
+                due += " · 按期每月至少存入 " + money(result["minimum_monthly"])
+            elif not result["deposits"]:
+                due += "（已过期）" if result["due_status"] == "expired" else "（截止前无存入日）"
+        lines.append(due)
+    monthly = goal["monthly_contribution"]
+    lines.append("原计划" + ("每月 " + money(monthly) + "，" if monthly is not None else "") + forecast(result))
+    for option in scenarios:
+        alt = option["scenario"]
+        lines.append("假设每月 " + money(alt["inputs"]["monthly"]["value"]) + "，" + forecast(alt))
+        delta = option["difference_months"]
+        if delta is not None:
+            lines[-1] += f" · 相差 {abs(delta)} 个月"
+    return "\n".join(lines)
+
+
+def _supersedes(old, new):
+    """自由情景没有目标 ID，只在原有数值一致且补齐缺项或纠正币种时替换。"""
+    if old["inputs"] == new["inputs"]:
+        return True
+    if old["status"] == "missing_input":
+        # 补入 0 也是有效修正，即便仍无法给出月数。允许分轮逐项补齐。
+        if new["status"] == "currency_mismatch":
+            return False
+        if not any(old["inputs"][k][field] is None and new["inputs"][k][field] is not None
+                   for k in old["inputs"] for field in ("value", "currency")):
+            return False
+    elif old["status"] != "currency_mismatch" or new["status"] in ("missing_input", "currency_mismatch"):
+        return False
+    for field, item in old["inputs"].items():
+        corrected = new["inputs"][field]
+        if item["goal_id"] != corrected["goal_id"]:
+            return False
+        if item["value"] is not None and item["value"] != corrected["value"]:
+            return False
+        if old["status"] != "currency_mismatch" and item["currency"] not in (None, corrected["currency"]):
+            return False
+    return True
+
+
+class SavingsResults:
+    """一次聊天内的计算依据，保留不同目标和不同月投入，按首次出现顺序展示。"""
+    def __init__(self):
+        self.goals = {}
+        self.free = []
+        self.errors = {}
+
+    def track_attempt(self, raw, outcome):
+        # 只清除同一目标、同一投入参数的旧错误。失败参数不用于推算金额。
+        try:
+            args = json_object(raw)
+            uid = identifier(args.get("goal_id"))
+            options = tuple((key, decimal_text(args[key])) for key in ("monthly_override", "monthly_reduction")
+                            if key in args)
+            key = (uid, options)
+        except ValidationError:
+            key = ("invalid", len(self.errors), None)
+        if outcome.get("error"):
+            self.errors[key] = outcome["error"]["message"]
+        elif outcome.get("ok"):
+            self.errors.pop(key, None)
+
+    def add(self, result):
+        if "goal" not in result:
+            self.free = [old for old in self.free if not _supersedes(old, result)]
+            self.free.append(result)
+            return
+        uid = result["goal"]["id"]
+        if uid not in self.goals or self.goals[uid][0]["version"] != result["version"]:
+            self.goals[uid] = (result, {})
+        if "scenario" in result:
+            monthly = result["scenario"]["inputs"]["monthly"]["value"]
+            if monthly != result["goal"]["monthly_contribution"]:
+                self.goals[uid][1][monthly] = result
+
+    def has_unknown_months(self):
+        if self.errors:
+            return True
+        for base, options in self.goals.values():
+            if base["months"] is None or any(o["scenario"]["months"] is None for o in options.values()):
+                return True
+        return any(item["months"] is None for item in self.free)
+
+    def explanation(self):
+        parts = [_goal_explanation(base, options.values()) for base, options in self.goals.values()]
+        for index, item in enumerate(self.free, 1):
+            label = f"自由方案 {index} · " if len(self.free) > 1 else ""
+            parts.append(label + _free_explanation(item))
+        if not parts:
+            return None
+        example = next(iter(self.goals.values()))[0] if self.goals else self.free[0]
+        return "\n\n".join(parts) + "\n计算口径：" + example["assumptions"]
+
+
 def savings_explanation(result):
     """只解释后端计算状态，不解析用户原话或筛查模型文本。"""
     if not result or not result.get("ok"):
         return None
+    results = SavingsResults()
+    results.add(result)
+    return results.explanation()
+
+
+def _free_explanation(result):
     labels = {"target": "目标", "saved": "已存", "monthly": "月存入"}
     status = result.get("status")
     if status == "missing_input":
@@ -67,7 +197,7 @@ def savings_explanation(result):
                        f"所需 {result['months']} 个月（向上取整）。")
     else:
         return None
-    return explanation + "\n计算口径：" + result["assumptions"]
+    return explanation
 
 
 def references(name, result):
@@ -125,16 +255,21 @@ class ChatTools:
                   "asset_id": {"type": "string", "maxLength": 100},
                   "metric": {"type": "string", "enum": ["price", "nav", "index_level", "spot_price"]}}, []),
             tool("calculate_savings", "Python计算固定月存入、不计收益/通胀的储蓄目标。必须调用此工具计算月数。"
+                 "两种互斥模式，绝不能混用。模式一：已确认目标只传goal_id；假设时仅增加currency及monthly_override（替换）或monthly_reduction（减少额）之一。只要有goal_id就禁止传target、saved、monthly。"
+                 "例如从人民币目标拿500元买黄金，必须传goal_id、currency=CNY、monthly_reduction=500.00三个字符串并另调query_market。模式二：无目标ID的自由情景才用target/saved/monthly三对象。"
                  "每项输入用source指定user（用户明确给出的情景）、sp_goal（目标金额取已确认goal_id）、sp_savings_budget（月存入取SP储蓄预算）。"
-                 "SP没有已存目标金额字段，不能把现金或投资预算当作已存款/月储蓄。缺失不猜，用user的value=null,currency=null。"
+                 "自由情景的已存金额须用户提供，不能把现金或投资预算当作已存款/月储蓄。缺失不猜，用user的value=null,currency=null。"
                  "模型负责理解用户金额/币种，工具验证结构和计算，不写SP。",
-                 {name: {"type": "object", "properties": {
+                 {"goal_id": {"type": "string"},
+                  "monthly_override": {**amount, "description": "假设月投入，十进制文本。每次使用都必须同时传currency。"},
+                  "monthly_reduction": amount,
+                  "currency": {"type": "string", "description": "传monthly_override或monthly_reduction时必填，与目标币种一致。"}, **{name: {"type": "object", "properties": {
                      "source": {"type": "string", "enum": {"target": ["user", "sp_goal"],
                          "saved": ["user"], "monthly": ["user", "sp_savings_budget"]}[name]},
                      "value": amount, "currency": {"type": ["string", "null"], "maxLength": 3},
                      "goal_id": {"type": ["string", "null"], "maxLength": 100}},
                      "required": ["source", "value", "currency", "goal_id"], "additionalProperties": False}
-                  for name in ("target", "saved", "monthly")}, ["target", "saved", "monthly"]),
+                  for name in ("target", "saved", "monthly")}}, []),
         ]
 
     def execute(self, name, raw):
@@ -198,7 +333,7 @@ class ChatTools:
 
     def query_market(self, args):
         args = dict(args)
-        days = args.pop("days") if "days" in args else None
+        days = args.pop("days", None)
         if days is not None and (type(days) is not int or days not in (30, 90, 365)):
             raise ValidationError("仅支持30、90、365自然日")
         if "query" in args:
@@ -236,6 +371,8 @@ class ChatTools:
             notice += "仅按history首尾有效日期解释变化，percent单位为%，null不可计算；变化不等于实际投资收益。"
         if asset["asset_type"] == "stock":
             notice += "股票按不复权收盘价。"
+            if not self.market.is_simulated:
+                notice += "来源请写 AKShare 真实历史日线（非实时）。交易日为中国市场日期，仅 fetched_at 末尾 Z 表示 UTC 获取时间。"
         if asset["asset_type"] == "commodity":
             if result["data"]:
                 notice += ("本次为虚构模拟样例，不是交易所实际价格。" if result["data"]["is_simulated"]
@@ -245,7 +382,40 @@ class ChatTools:
         return {"ok": result["data"] is not None, "asset": asset, **result,
                 "display_unit": unit, "notice": notice}
 
+    def goal_plan(self, args):
+        option = "monthly_reduction" if "monthly_reduction" in args else "monthly_override"
+        if option in args and "currency" not in args:
+            raise ValidationError("假设月投入缺少 currency，请仅补传失败方案，带上目标币种，不重复已成功的查询")
+        exact_keys(args, ("goal_id", option, "currency") if option in args else ("goal_id",), "目标计算")
+        profile = self.store.get_profile()
+        uid = identifier(args["goal_id"])
+        goal = next((g for g in profile["goals"] if g["id"] == uid), None)
+        if goal is None:
+            raise NotFound("目标不存在")
+        result = plan(goal)
+        result.update(goal=goal, version=profile["version"])
+        result["assumptions"] += "北京时间下月1日起每月1日存入，截止日当天计入。"
+        if option in args:
+            if currency(args["currency"]) != goal["currency"] or not isinstance(args[option], str):
+                raise ValidationError("情景金额请用目标原币种和十进制文本，不换汇")
+            value = decimal_text(args[option])
+            if option == "monthly_reduction":
+                if goal["monthly_contribution"] is None:
+                    return result
+                reduced = Decimal(goal["monthly_contribution"]) - Decimal(value)
+                if reduced < 0:
+                    raise ValidationError("减少额超过该目标月投入")
+                value = format(reduced, ".2f")
+            scenario = plan({**goal, "monthly_contribution": value})
+            delta = None
+            if result["months"] is not None and scenario["months"] is not None:
+                delta = scenario["months"] - result["months"]
+            result.update(scenario=scenario, difference_months=delta)
+        return result
+
     def calculate_savings(self, args):
+        if "goal_id" in args:
+            return self.goal_plan(args)
         exact_keys(args, ("target", "saved", "monthly"), "储蓄计算")
         profile = self.store.get_profile()
         inputs = {}
@@ -272,25 +442,4 @@ class ChatTools:
                     raise ValidationError("不支持该字段的SP来源；已存金额须由用户明确提供")
             inputs[field] = {"value": value, "currency": unit, "source": source,
                              "goal_id": item["goal_id"], "sp_version": profile["version"] if source != "user" else None}
-        result = {"ok": True, "inputs": inputs, "gap": None, "months": None, "currency": None,
-                  "assumptions": "每月固定存入；不计收益、通胀、费用及汇率；情景不写入SP。"}
-        known_currencies = {i["currency"] for i in inputs.values() if i["currency"] is not None}
-        if len(known_currencies) > 1:
-            return {**result, "status": "currency_mismatch", "message": "输入币种不一致，不做换汇"}
-        missing = [k for k in ("target", "saved") if inputs[k]["value"] is None or inputs[k]["currency"] is None]
-        if missing:
-            return {**result, "status": "missing_input", "missing": missing, "message": "金额或币种未知，请补充缺失输入"}
-        with localcontext() as ctx:
-            ctx.prec = 50
-            gap = max(Decimal(inputs["target"]["value"]) - Decimal(inputs["saved"]["value"]), Decimal(0))
-            if gap and (inputs["monthly"]["value"] is None or inputs["monthly"]["currency"] is None):
-                return {**result, "gap": format(gap, ".2f"), "currency": inputs["target"]["currency"],
-                        "status": "missing_input", "missing": ["monthly"], "message": "月存入金额或币种未知，请补充"}
-            if not gap:
-                return {**result, "gap": "0.00", "months": 0, "currency": inputs["target"]["currency"],
-                        "status": "reached", "message": "已达到目标，无需继续存入"}
-            monthly = Decimal(inputs["monthly"]["value"])
-            months = int((gap / monthly).to_integral_value(rounding=ROUND_CEILING)) if gap and monthly else (0 if not gap else None)
-        return {**result, "gap": format(gap, ".2f"), "months": months, "currency": inputs["target"]["currency"],
-                "status": "reached" if not gap else "unreachable" if not monthly else "calculated",
-                "message": "按当前条件无法达成：尚有差额且月存入为零" if gap and not monthly else "已按月数向上取整"}
+        return savings(inputs)
