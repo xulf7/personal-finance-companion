@@ -1,6 +1,7 @@
 """聊天仅可调用的三个有限工具；模型参数是数据，不执行 SQL、代码或 URL。"""
 
 import json
+from datetime import date
 from decimal import Decimal
 
 from . import db
@@ -72,10 +73,16 @@ def _goal_explanation(result, scenarios):
             elif not result["deposits"]:
                 due += "（已过期）" if result["due_status"] == "expired" else "（截止前无存入日）"
         lines.append(due)
+    first = result["first_deposit_date"]
+    if first:
+        lines.append(f"首次计划存入 {first}")
     monthly = goal["monthly_contribution"]
     lines.append("原计划" + ("每月 " + money(monthly) + "，" if monthly is not None else "") + forecast(result))
     for option in scenarios:
         alt = option["scenario"]
+        if not first and alt["first_deposit_date"]:
+            first = alt["first_deposit_date"]
+            lines.append(f"假设方案首次存入 {first}")
         lines.append("假设每月 " + money(alt["inputs"]["monthly"]["value"]) + "，" + forecast(alt))
         delta = option["difference_months"]
         if delta is not None:
@@ -283,7 +290,7 @@ class ChatTools:
                   "days": {"type": "integer", "enum": [30, 90, 365]},
                   "asset_id": {"type": "string", "maxLength": 100},
                   "metric": {"type": "string", "enum": ["price", "nav", "index_level", "spot_price"]}}, []),
-            tool("calculate_savings", "Python计算固定月存入、不计收益/通胀的储蓄目标。必须调用此工具计算月数。"
+            tool("calculate_savings", "Python计算固定月存入、不计收益/通胀的储蓄目标。已有目标的进度、还需多久、首存及完成日期必须调用此工具。直接引用原计划或scenario中的first_deposit_date、projected_date和months，不按今天的日号推算。"
                  "两种互斥模式，绝不能混用。模式一：已确认目标只传goal_id；假设时仅增加currency及monthly_override（替换）或monthly_reduction（减少额）之一。只要有goal_id就禁止传target、saved、monthly。"
                  "例如从人民币目标拿500元买黄金，必须传goal_id、currency=CNY、monthly_reduction=500.00三个字符串并另调query_market。模式二：无目标ID的自由情景才用target/saved/monthly三对象。"
                  "每项输入用source指定user（用户明确给出的情景）、sp_goal（目标金额取已确认goal_id）、sp_savings_budget（月存入取SP储蓄预算）。"
@@ -435,7 +442,7 @@ class ChatTools:
                 if reduced < 0:
                     raise ValidationError("减少额超过该目标月投入")
                 value = format(reduced, ".2f")
-            scenario = plan({**goal, "monthly_contribution": value})
+            scenario = plan({**goal, "monthly_contribution": value}, date.fromisoformat(result["as_of"]))
             delta = None
             if result["months"] is not None and scenario["months"] is not None:
                 delta = scenario["months"] - result["months"]

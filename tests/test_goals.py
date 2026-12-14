@@ -259,6 +259,49 @@ class GoalTests(StorageCase):
         self.assertEqual(calc(target_date="2026-12-13")["due_status"], "expired")
         self.assertEqual(calc(target_date="2027-01-01")["deposits"], 1)
 
+    def test_future_deposit_calendar(self):
+        for day, first in ((date(2026, 12, 31), "2027-01-01"),
+                           (date(2028, 1, 31), "2028-02-01"),
+                           (date(2028, 2, 29), "2028-03-01"),
+                           (date(2028, 3, 1), "2028-04-01")):
+            with self.subTest(day=day):
+                p = plan(dict(GOAL, saved_amount="10500", target_date=first), day)
+                self.assertEqual((p["first_deposit_date"], p["projected_date"], p["deposits"],
+                                  p["due_status"]), (first, first, 1, "on_track"))
+
+    def test_no_unreliable_dates(self):
+        for fields in (dict(saved_amount="12000"), dict(saved_amount=None), dict(target_amount=None),
+                       dict(monthly_contribution="0"), dict(monthly_contribution=None)):
+            with self.subTest(fields=fields):
+                p = plan(dict(GOAL, **fields), date(2026, 12, 15))
+                self.assertIsNone(p["first_deposit_date"])
+                self.assertIsNone(p["projected_date"])
+        p = plan(GOAL, date(9999, 11, 30))
+        self.assertEqual(p["first_deposit_date"], "9999-12-01")
+        self.assertIsNone(p["projected_date"])
+        self.assertIsNone(plan(GOAL, date.max)["first_deposit_date"])
+
+    @patch("app.goals.today", return_value=date(2026, 12, 15))
+    def test_tool_and_dashboard_calendar_after_update(self, clock):
+        tools = ChatTools(self.database)
+        self.store.edit_profile([put(target_date="2027-06-30")], expected_version=1)
+        base = self.store.dashboard()["plans"]["trip"]
+        for amount, months, end, status in (("1000", 9, "2027-09-01", "shortfall"),
+                                             ("1500", 6, "2027-06-01", "on_track"),
+                                             ("2000", 5, "2027-05-01", "on_track")):
+            clock.reset_mock()
+            r = tools.calculate_savings(dict(goal_id="trip", monthly_override=amount, currency="CNY"))
+            clock.assert_called_once_with()
+            for key in ("first_deposit_date", "projected_date", "as_of", "months", "deposits"):
+                self.assertEqual(base[key], r[key])
+            alt = r["scenario"]
+            self.assertEqual((alt["first_deposit_date"], alt["months"], alt["projected_date"],
+                              alt["deposits"], alt["due_status"]), ("2027-01-01", months, end, 6, status))
+        self.store.edit_profile([put(saved_amount="4500", target_date="2027-06-30")], expected_version=2)
+        for r in (self.store.dashboard()["plans"]["trip"], tools.calculate_savings({"goal_id": "trip"})):
+            self.assertEqual((r["first_deposit_date"], r["months"], r["projected_date"]),
+                             ("2027-01-01", 5, "2027-05-01"))
+
     def test_months_beyond_js_safe_integer_and_cross_currency(self):
         enormous = dict(GOAL, target_amount="999999999999999999.99", saved_amount="0.00",
                         monthly_contribution="0.01")
