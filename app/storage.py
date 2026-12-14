@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from . import db
 from .config import Config
+from .goals import goal_summary
 from .errors import InvalidState, NotFound, ValidationError, VersionConflict
 from .validation import (
     FINANCE_FIELDS, canonical, identifier, operations, summary_content, text, version_number,
@@ -48,9 +49,8 @@ class Store:
     @staticmethod
     def _profile(conn):
         result = _one(conn, "profile", 1)
-        result["goals"] = [dict(r) for r in conn.execute(
-            "SELECT id, name, target_amount, currency, target_date FROM goals ORDER BY id"
-        )]
+        result["goals"] = [{k: r[k] for k in r.keys() if k != "profile_id"}
+                           for r in conn.execute("SELECT * FROM goals ORDER BY id")]
         result["holdings"] = [dict(r) for r in conn.execute(
             "SELECT id, asset_code, quantity, unit_cost, currency FROM holdings ORDER BY id"
         )]
@@ -79,7 +79,7 @@ class Store:
                 if total:
                     share = format(savings * 100 / total, ".2f")
         return {"profile": profile, "pending_count": pending, "monthly_balance": balance,
-                "budget_total": budget, "savings_percent": share}
+                "budget_total": budget, "savings_percent": share, **goal_summary(profile)}
 
     @staticmethod
     def _check_version(profile, expected):
@@ -105,11 +105,19 @@ class Store:
                 conn.execute("UPDATE profile SET risk_preference=? WHERE id=1", (change["value"],))
             elif op == "set_goal":
                 goal = change["goal"]
+                old = conn.execute("SELECT * FROM goals WHERE id=?", (goal["id"],)).fetchone()
+                if old and old["currency"] != goal["currency"] and any(
+                        old[k] is not None for k in ("saved_amount", "monthly_contribution")):
+                    raise ValidationError("目标已有储蓄或投入计划，请先清空并保存后再切换币种，不自动换汇")
+                goal = {**(dict(old) if old else {}), **goal}
                 conn.execute(
-                    "INSERT INTO goals (id,name,target_amount,currency,target_date) VALUES (?,?,?,?,?) "
+                    "INSERT INTO goals (id,name,target_amount,currency,target_date,saved_amount,monthly_contribution) "
+                    "VALUES (?,?,?,?,?,?,?) "
                     "ON CONFLICT(id) DO UPDATE SET name=excluded.name, target_amount=excluded.target_amount, "
-                    "currency=excluded.currency, target_date=excluded.target_date",
-                    tuple(goal[k] for k in ("id", "name", "target_amount", "currency", "target_date")),
+                    "currency=excluded.currency, target_date=excluded.target_date, saved_amount=excluded.saved_amount, "
+                    "monthly_contribution=excluded.monthly_contribution",
+                    tuple(goal.get(k) for k in ("id", "name", "target_amount", "currency", "target_date",
+                                                "saved_amount", "monthly_contribution")),
                 )
             elif op == "set_holding":
                 holding = change["holding"]
@@ -219,6 +227,42 @@ class Store:
         with self._session() as conn:
             return _decoded(_one(conn, "summaries", identifier(summary_id)), "content_json", "content")
 
+    def recent_memories(self):
+        return self.memory_page("summaries")["items"]
+
+    def summary_messages(self, summary_id):
+        with self._session() as conn:
+            summary = _one(conn, "summaries", identifier(summary_id))
+            return [dict(row) for row in conn.execute(
+                "SELECT sequence,content FROM messages WHERE conversation_id=? AND role='user' "
+                "AND sequence BETWEEN ? AND ? ORDER BY sequence",
+                (summary["conversation_id"], summary["first_sequence"], summary["last_sequence"]))]
+
+    def memory_page(self, kind, before=None, last_id=None):
+        if kind == "summaries":
+            query = "SELECT s.*, c.title FROM summaries s JOIN conversations c ON c.id=s.conversation_id"
+            timestamp, key = "s.created_at", "s.id"
+        elif kind == "changes":
+            query = "SELECT p.* FROM profile_changes p"
+            timestamp, key = "COALESCE(p.processed_at,p.created_at)", "p.id"
+        else:
+            raise NotFound("未知记忆类别")
+        args = ()
+        if before is not None or last_id is not None:
+            args = (text(before, "分页时间", 40), identifier(last_id))
+            query += f" WHERE ({timestamp}, {key}) < (?, ?)"
+        with self._session() as conn:
+            rows = conn.execute(query + f" ORDER BY {timestamp} DESC, {key} DESC LIMIT 13", args).fetchall()
+            if kind == "summaries":
+                items = [_decoded(r, "content_json", "content") for r in rows[:12]]
+            else:
+                items = self._change_views(conn, rows[:12])
+            cursor = None
+            if len(rows) > 12:
+                last = items[-1]
+                cursor = {"before": last.get("processed_at") or last["created_at"], "last_id": last["id"]}
+            return {"items": items, "next": cursor}
+
     def list_summaries(self, conversation_id):
         with self._session() as conn:
             _one(conn, "conversations", identifier(conversation_id))
@@ -295,6 +339,46 @@ class Store:
                 "SELECT * FROM profile_changes WHERE (? IS NULL OR status=?) ORDER BY created_at,id", (status, status)
             )]
 
+    @staticmethod
+    def _display_operation(op, snapshot):
+        if op["op"] != "set_goal":
+            return op
+        goal = op["goal"]
+        if not snapshot or "goals" not in snapshot or snapshot.get("goals_truncated"):
+            return {"op": "goal_snapshot", "goal": goal}
+        old = next((g for g in snapshot["goals"] if g["id"] == goal["id"]), None)
+        if old is None:
+            return {"op": "create_goal", "goal": goal}
+        # 只比较当时的基线和本条候选。旧客户端省略的字段保持不变。
+        fields = {k: {"before": old[k], "after": goal[k]}
+                  for k in ("name", "target_amount", "saved_amount", "monthly_contribution", "target_date")
+                  if k in goal and k in old and old[k] != goal[k]}
+        if not fields or old["currency"] != goal["currency"]:
+            return {"op": "goal_snapshot", "goal": goal}
+        return {"op": "update_goal", "name": old["name"], "currency": old["currency"], "fields": fields}
+
+    def _change_views(self, conn, rows):
+        result = []
+        for raw in rows:
+            row = _decoded(raw, "operations_json", "operations")
+            archive = conn.execute(
+                "SELECT a.id,a.profile_json FROM archive_requests a JOIN archive_evidence e ON e.archive_id=a.id "
+                "WHERE e.change_id=? AND e.source_message_id=? AND a.conversation_id=? AND a.status='succeeded'",
+                (row["id"], row["source_message_id"], row["conversation_id"])).fetchone()
+            snapshot = json.loads(archive["profile_json"]) if archive else None
+            if snapshot and snapshot.get("version") != row["base_version"]:
+                snapshot = None
+            row["archive_id"] = archive["id"] if archive else None
+            row["display_operations"] = [self._display_operation(op, snapshot) for op in row["operations"]]
+            row["source_conversation"] = _one(conn, "conversations", row["conversation_id"])
+            row["source_message"] = _one(conn, "messages", row["source_message_id"])
+            result.append(row)
+        return result
+
+    def change_views(self):
+        with self._session() as conn:
+            return self._change_views(conn, conn.execute("SELECT * FROM profile_changes ORDER BY created_at,id"))
+
     def confirm_change(self, change_id):
         with self._session(write=True) as conn:
             change = _one(conn, "profile_changes", identifier(change_id))
@@ -351,6 +435,8 @@ class Store:
             if any(r['base_version'] != base for r in chosen):
                 raise VersionConflict("同批次候选基于不同档案版本，不能合并确认")
             values, risk, risk_set, selected_currency = {}, None, False, None
+            goals = {}
+            originals = {g["id"]: g for g in json.loads(archive["profile_json"]).get("goals", [])}
             for row in chosen:
                 for change in operations(json.loads(row['operations_json'])):
                     if change['op'] == 'set_finances':
@@ -365,11 +451,25 @@ class Store:
                         if risk_set and risk != change['value']:
                             raise InvalidState("同批次字段 risk_preference 有不同目标值，请先拒绝冲突项")
                         risk, risk_set = change['value'], True
+                    elif change["op"] == "set_goal":
+                        goal = change["goal"]
+                        uid = goal["id"]
+                        original = originals.get(uid, {})
+                        merged_goal = goals.setdefault(uid, dict(original))
+                        for key, value in goal.items():
+                            if key in original and original[key] == value:
+                                continue
+                            if key in merged_goal and merged_goal[key] not in (original.get(key), value):
+                                raise InvalidState("同一目标字段有冲突，请先拒绝冲突项")
+                            merged_goal[key] = value
                     else:
-                        raise InvalidState("批次合并只支持归档的基础财务和风险偏好，其他操作请单条处理")
+                        raise InvalidState("此操作请单条处理")
             merged = ([{'op': 'set_finances', 'currency': selected_currency, 'values': values}] if values else [])
             if risk_set:
                 merged.append({'op': 'set_risk', 'value': risk})
+            if len({g["name"] for g in goals.values()}) != len(goals):
+                raise InvalidState("批次中有重名目标，请先核对")
+            merged.extend({"op": "set_goal", "goal": g} for g in goals.values())
             profile = self._apply(conn, operations(merged), base)
             at = db.now()
             conn.executemany("UPDATE profile_changes SET status='confirmed',processed_at=?,applied_version=? WHERE id=?",

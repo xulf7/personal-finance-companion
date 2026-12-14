@@ -7,9 +7,9 @@ function grouped(value) {
   return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (fraction ? "." + fraction : "");
 }
 
-function dashboardView({$, api, node, say, time, icon}) {
+function dashboardView({$, api, node, say, time, ask}) {
   let sequence = 0;
-  function render({profile, pending_count, monthly_balance, budget_total, savings_percent}) {
+  function render({profile, pending_count, monthly_balance, budget_total, savings_percent, plans, over_budget}) {
     const currency = profile.currency;
     const money = (value, unit = currency) => {
       if (value == null) return "未填写";
@@ -40,13 +40,45 @@ function dashboardView({$, api, node, say, time, icon}) {
     goals.replaceChildren();
     holdings.replaceChildren();
     if (!profile.goals.length) goals.append(node("p", "还没有目标，可在档案中设置目标金额与日期。", "empty"));
-    for (const goal of profile.goals) {
-      const row = node("div", undefined, "data-row");
-      const title = node("div");
-      title.append(node("b", goal.name), node("p", goal.target_date ? "目标日期 · " + goal.target_date : "日期未填写"));
-      row.append(icon("flag"), title, node("b", goal.target_amount == null ? goal.currency + " 未填写" : money(goal.target_amount, goal.currency)));
-      goals.append(row);
-    }
+    $("allocation-note").hidden = !over_budget;
+    $("allocation-note").textContent = over_budget ? "已知同币种目标月投入超出储蓄预算 " + money(over_budget) : "";
+    const more = node("details");
+    more.append(node("summary", "查看其余 " + (profile.goals.length - 2) + " 个目标"));
+    profile.goals.forEach((goal, index) => {
+      const plan = plans[goal.id], row = node("section", undefined, "goal-plan");
+      const amount = value => money(value, goal.currency);
+      const head = node("div", undefined, "section-heading");
+      const percent = plan.progress == null ? "暂无比例" :
+        plan.progress === "0.00" && goal.saved_amount !== "0.00" ? "<0.01%" :
+        plan.progress === "100.00" && plan.status !== "reached" ? ">99.99%" :
+        plan.progress.replace(/\.00$/, "") + "%";
+      head.append(node("b", goal.name), node("strong", percent));
+      row.append(head, node("p", "已存 " + amount(goal.saved_amount) + " / 目标 " + amount(goal.target_amount)));
+      if (plan.progress != null) {
+        const bar = node("progress");
+        bar.max = 100;
+        bar.value = Math.min(100, Number(plan.progress));
+        bar.setAttribute("aria-label", goal.name + "完成比例");
+        row.append(bar);
+      }
+      const forecast = plan.months ? "还需 " + grouped(plan.months_text) + " 个月" + (plan.projected_date ? " · 预计 " + plan.projected_date : "") :
+        {reached:"已达成", unreachable:"月投入为零，无法达成"}[plan.status] || "信息不足，待补充";
+      row.append(node("b", (plan.gap == null ? "" : "还差 " + amount(plan.gap) + " · ") + forecast));
+      const status = {expired:"已过期", no_deposit:"截止前无存入日", on_track:"预计按期", shortfall:"投入不足", unknown:"待评估", reached:"已达成"};
+      const due = goal.target_date ? " · " + goal.target_date + " 截止 · " + status[plan.due_status] : "";
+      const minimum = plan.minimum_monthly && plan.months !== 0 ? " · 至少每月 " + amount(plan.minimum_monthly) : "";
+      row.append(node("p", "月投入 " + amount(goal.monthly_contribution) + due + minimum,
+        ["shortfall","expired","no_deposit"].includes(plan.due_status) ? "feedback warning" : "hint"));
+      const actions = node("div", undefined, "actions");
+      for (const label of ["分析这个目标", "调整月投入试算"]) {
+        const button = node("button", label, "quiet");
+        button.onclick = () => ask(goal, label === "调整月投入试算");
+        actions.append(button);
+      }
+      row.append(actions);
+      (index < 2 ? goals : more).append(row);
+    });
+    if (profile.goals.length > 2) goals.append(more);
     if (!profile.holdings.length) holdings.append(node("p", "还没有持仓，可在档案中添加资产与数量。", "empty"));
     else {
       const labels = node("div", undefined, "holding-row hint");

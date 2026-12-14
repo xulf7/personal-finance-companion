@@ -52,7 +52,7 @@ async function fetch(url, options) {
   }
   return {ok: true, status: 200, json: async () => ({data: structuredClone(data)})};
 }
-const context = {document, fetch, console, dashboardView: () => () => {}, Option: function(text, value) { const e = new Element("option"); e.textContent = text; e.value = value; return e; }};
+const context = {document, fetch, console, financialMemory: () => ({}), dashboardView: () => () => {}, Option: function(text, value) { const e = new Element("option"); e.textContent = text; e.value = value; return e; }};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), context);
 const buttons = () => get("changes-list").querySelectorAll("button");
 const batchButton = () => buttons().find((b) => b.textContent.startsWith("合并确认"));

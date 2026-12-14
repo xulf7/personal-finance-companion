@@ -110,7 +110,11 @@ def operations(value):
         elif op == "set_goal":
             exact_keys(item, ("op", "goal"), op)
             goal = item["goal"]
-            exact_keys(goal, ("id", "name", "target_amount", "currency", "target_date"), "目标")
+            optional = {"saved_amount": "已储蓄金额", "monthly_contribution": "每月计划投入"}
+            if not isinstance(goal, dict):
+                raise ValidationError("目标须为对象")
+            exact_keys(goal, ("id", "name", "target_amount", "currency", "target_date",
+                              *(optional.keys() & goal.keys())), "目标")
             target_date = goal["target_date"]
             if target_date is not None:
                 try:
@@ -122,6 +126,7 @@ def operations(value):
                 "id": identifier(goal["id"]), "name": text(goal["name"], "目标名称", 200),
                 "target_amount": _profile_decimal(goal["target_amount"], "目标金额"),
                 "currency": currency(goal["currency"]), "target_date": target_date,
+                **{k: _profile_decimal(goal[k], label) for k, label in optional.items() if k in goal},
             }})
         elif op == "set_holding":
             exact_keys(item, ("op", "holding"), op)

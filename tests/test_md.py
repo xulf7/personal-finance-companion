@@ -97,7 +97,7 @@ class MDMigrationTests(StorageCase):
 
         before = snapshot(self.database)
         result = self.initialize()
-        self.assertEqual(result["version"], 5)
+        self.assertEqual(result["version"], len(db.migration_files()))
         self.assertEqual(snapshot(result["backup"]), before)
         self.assertEqual(snapshot(self.database), before)
         with db.connection(self.database) as conn:

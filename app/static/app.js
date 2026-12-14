@@ -90,7 +90,7 @@
     input.dataset.field = field;
     if (type === "currency") currencyOptions(input, value || "CNY");
     else { input.type = type; input.value = value ?? ""; input.placeholder = "未填写"; }
-    if (["target_amount", "quantity", "unit_cost"].includes(field)) input.inputMode = "decimal";
+    if (["target_amount", "saved_amount", "monthly_contribution", "quantity", "unit_cost"].includes(field)) input.inputMode = "decimal";
     input.required = required;
     label.append(input);
     row.append(label);
@@ -111,6 +111,8 @@
       control(grid, "name", "目标名称", value.name, "text", true);
       control(grid, "target_amount", "目标金额", value.target_amount);
       control(grid, "currency", "目标币种", value.currency || $("profile-currency").value || state.profile?.currency, "currency");
+      control(grid, "saved_amount", "已储蓄金额", value.saved_amount);
+      control(grid, "monthly_contribution", "每月计划投入", value.monthly_contribution);
       control(grid, "target_date", "目标日期", value.target_date, "date");
     } else {
       control(grid, "asset_code", "资产名称或代码", value.asset_code, "text", true);
@@ -183,7 +185,7 @@
     for (const kind of ["goal", "holding"]) {
       const original = profile[kind === "goal" ? "goals" : "holdings"];
       const seen = new Set();
-      const keys = kind === "goal" ? ["id", "name", "target_amount", "currency", "target_date"] : ["id", "asset_code", "quantity", "unit_cost", "currency"];
+      const keys = kind === "goal" ? ["id", "name", "target_amount", "currency", "target_date", "saved_amount", "monthly_contribution"] : ["id", "asset_code", "quantity", "unit_cost", "currency"];
       for (const row of document.querySelectorAll(`[data-item="${kind}"]`)) {
         const value = {id: row.dataset.id};
         for (const key of keys.slice(1)) value[key] = nullable(row.querySelector(`[data-field="${key}"]`).value);
@@ -277,6 +279,7 @@
     if (!keepPosition) messagesBox.replaceChildren(node("p", "正在读取消息…", "empty"));
     $("summaries").replaceChildren();
     $("archive-generate").disabled = true;
+    $("memory").classList.remove("unarchived");
     say("archive-status", "正在检查可归档范围…");
     if (!conversationId) { $("messages").replaceChildren(node("p", "暂无会话，请先新建会话。", "empty")); say("chat-status", ""); say("archive-status", "选择会话后检查可归档范围。"); return; }
     say("chat-status", "正在读取会话…");
@@ -286,6 +289,8 @@
       if (ticket !== state.sessionRequest || conversationId !== state.active) return;
       const {messages, turns} = history;
       state.archives.set(conversationId, archive);
+      $("memory").classList.toggle("unarchived", Boolean(archive.can_archive || archive.pending));
+      $("memory").title = archive.pending ? "请查看归档状态" : archive.can_archive ? "有新对话待归档" : "查看历史记忆";
       const pendingArchive = archive.pending;
       const latestArchive = archive.latest;
       const previousArchive = latestArchive ? `已归档 #${latestArchive.first_sequence}–#${latestArchive.last_sequence}，摘要第 ${latestArchive.summary.version} 版，新建 ${latestArchive.candidate_count} 个待确认项（来源及当前状态见待确认变更页）。` : "";
@@ -335,7 +340,7 @@
         }
         messagesBox.append(state.preview.assistantRow);
       }
-      if (!summaries.length) $("summaries").append(node("p", "暂无摘要。完整轮次可点击生成归档摘要；普通发送不会自动归档。", "empty"));
+      if (!summaries.length) $("summaries").append(node("p", "暂无摘要。完整轮次可点击生成归档摘要；自动归档可在归档与摘要中开启。", "empty"));
       for (const summary of summaries) {
         const detail = node("details");
         detail.open = summary.id === latestArchive?.summary?.id;
@@ -351,6 +356,7 @@
     } catch (error) { if (ticket === state.sessionRequest && conversationId === state.active) { $("messages").replaceChildren(); say("chat-status", error.message, "error"); say("archive-status", `无法读取归档状态：${error.message}`, "error"); } }
   }
   function selectConversation(id) {
+    if (state.active && id !== state.active) memoryView.leave(state.active);
     if (state.active) state.drafts.set(state.active, $("message-text").value);
     state.active = id;
     say("archive-result", "");
@@ -405,6 +411,10 @@
       const created = await api("/conversations", "POST", {title});
       if ($("conversation-title").value === title) $("conversation-title").value = "";
       await loadConversations(created.id);
+      if (state.question && state.active === created.id) {
+        $("message-text").value = state.question;
+        state.drafts.set(created.id, state.question);
+      }
       $("create-session").close();
       $("message-text").focus();
     } catch (error) { say("create-error", error.message, "error"); }
@@ -513,6 +523,7 @@
     } finally {
       state.preview = null;
       state.sending = false;
+      if ($("panel-chat").hidden || state.active !== id) memoryView.leave(id);
       if (!$("panel-market").hidden) loadMarket();
       if (state.active) await loadSession(state.active, true);
     }
@@ -530,6 +541,7 @@
     const retry = archive.pending?.can_retry ? archive.pending.id : null;
     if (!await confirmAction(retry ? "明确重试归档？" : "生成归档摘要？", "将调用外部模型，可能计费。保存结构化摘要和跨会话记忆；有可核对依据时仅生成待确认候选，确认前不改变财务档案。")) return;
     if (state.archiving) return;
+    memoryView.clearNotice(id);
     say("archive-result", "");
     state.archiving = id;
     $("archive-generate").disabled = true;
@@ -554,7 +566,27 @@
     return operations.map((change) => {
       if (change.op === "set_finances") return Object.entries(change.values).map(([key, value]) => `${labels[key] || key}：${value === null ? "未知（清空该数值）" : shown(value)} ${change.currency}`).join("\n");
       if (change.op === "set_risk") return `风险偏好：${riskNames[change.value] || "未填写"}`;
-      if (change.op === "set_goal") { const g = change.goal; return `保存财务目标：${g.name}\n目标金额：${shown(g.target_amount)} ${g.currency}\n目标日期：${shown(g.target_date)}`; }
+      if (change.op === "update_goal") {
+        const fields = {name:"目标名称", target_amount:"目标金额", saved_amount:"已储蓄金额",
+          monthly_contribution:"每月计划投入", target_date:"截止日期"};
+        const lines = Object.entries(change.fields).map(([key, {before, after}]) => {
+          const unit = ["name", "target_date"].includes(key) ? "" : " " + change.currency;
+          return fields[key] + " · " + shown(before) + " → " + (after === null ? "清空" : after) + unit;
+        });
+        return ["更新目标 · " + change.name, ...lines].join("\n");
+      }
+      if (["set_goal", "create_goal", "goal_snapshot"].includes(change.op)) {
+        const g = change.goal;
+        const existing = profile?.goals.find(item => item.id === g.id);
+        const terms = item => [item.name + " · " + item.currency, "目标金额 " + shown(item.target_amount),
+          ...("saved_amount" in item ? ["已储蓄 " + shown(item.saved_amount)] : []),
+          ...("monthly_contribution" in item ? ["月投入 " + shown(item.monthly_contribution)] : []),
+          "目标日期 " + shown(item.target_date)].join("\n");
+        if (change.op === "create_goal") return "新增目标\n" + terms(g);
+        if (change.op === "goal_snapshot") return "目标候选内容（缺少历史基线，非最终状态）\n" + terms(g);
+        if (!profile) return terms(g);
+        return existing ? "更新目标 · 当前\n" + terms(existing) + "\n拟改为\n" + terms(g) : "新增目标\n" + terms(g);
+      }
       if (change.op === "set_holding") { const h = change.holding; return `保存持仓：${h.asset_code}\n数量：${shown(h.quantity)}\n单位成本：${shown(h.unit_cost)} ${h.currency}`; }
       const items = change.op === "remove_goal" ? profile?.goals : profile?.holdings;
       const found = items?.find((item) => item.id === change.id);
@@ -565,11 +597,16 @@
     const box = node("div", undefined, "comparison");
     const pair = (label, before, after) => {
       const row = node("div");
-      row.append(node("b", label), node("span", "当前 · " + before), node("span", "→", "arrow"), node("strong", "拟改为 " + after));
+      const multiline = before.includes("\n") || after.includes("\n");
+      if (multiline) row.className = "record-diff";
+      row.append(node("b", label), node("span", (multiline ? "当前\n" : "当前 · ") + before),
+        node("span", "→", "arrow"), node("strong", (multiline ? "拟改为\n" : "拟改为 ") + after));
       box.append(row);
     };
-    for (const op of change.operations) {
-      if (op.op === "set_finances") {
+    for (const op of change.display_operations || change.operations) {
+      if (["update_goal", "create_goal", "goal_snapshot"].includes(op.op)) {
+        box.append(node("p", describeOperations([op], null), "goal-diff"));
+      } else if (op.op === "set_finances") {
         for (const [key, val] of Object.entries(op.values)) {
           const current = profile[key] == null ? "未填写" : profile[key] + " " + profile.currency;
           pair(labels[key], current, val == null ? "清空" : val + " " + op.currency);
@@ -579,8 +616,9 @@
       } else {
         const kind = op.op.endsWith("goal") ? "goal" : "holding";
         const found = profile[kind + "s"].find(item => item.id === (op.id || op[kind]?.id));
-        pair(kind === "goal" ? "目标" : "持仓", found ? describeOperations([{op: "set_" + kind, [kind]: found}]) : "无记录",
-          op.id ? "删除" : describeOperations([op]));
+        pair(kind === "goal" ? (op.id ? "删除目标" : found ? "更新目标" : "新增目标") : "持仓",
+          found ? describeOperations([{op: "set_" + kind, [kind]: found}], null) : "无记录",
+          op.id ? "删除" : describeOperations([op], null));
       }
     }
     return box;
@@ -620,8 +658,8 @@
               if (state.changesBusy) return;
               beginChangesOperation();
               try {
-                const description = pending.map((row, index) => `${index + 1}. ${describeOperations(row.operations, profile)}\n原始用户消息：${row.source_message.content}\n基于档案版本 ${row.base_version}`).join("\n\n");
-                if (!await confirmAction("合并确认以下全部变更？", `${description}\n\n请核对模型是否正确理解原文及金额单位。一次校验版本并更新档案；同一字段有不同目标值时将拒绝，不会覆盖。`)) {
+                const description = pending.map((row, index) => `${index + 1}. ${describeOperations(row.display_operations || row.operations, profile)}\n原始用户消息：${row.source_message.content}\n基于档案版本 ${row.base_version}`).join("\n\n");
+                if (!await confirmAction("合并确认以下全部变更？", `${description}\n\n请核对模型是否正确理解原文及金额单位。列出的修改将同时生效，按同一基准版本合并写入；同一字段有不同目标值时将拒绝，不会覆盖。`)) {
                   say("changes-status", "已取消确认，未写入。");
                   return;
                 }
@@ -650,7 +688,7 @@
         } else {
           const result = node("div", undefined, "history-result");
           result.append(node("span", change.status === "confirmed" ? "已应用" : "未应用 · 此次拒绝未修改档案"),
-            node("strong", describeOperations(change.operations, null)));
+            node("strong", describeOperations(change.display_operations || change.operations, null)));
           card.append(result);
         }
         card.append(
@@ -669,7 +707,7 @@
             if (state.changesBusy) return;
             beginChangesOperation();
             try {
-              if (action === "confirm" && !await confirmAction("确认应用以下修改？", `${describeOperations(change.operations, profile)}\n\n原始用户消息：${change.source_message.content}\n\n请核对模型是否正确理解原文及金额单位。仅在确认后写入当前档案；旧版本冲突将拒绝保存。`)) {
+              if (action === "confirm" && !await confirmAction("确认应用以下修改？", `${describeOperations(change.display_operations || change.operations, profile)}\n\n原始用户消息：${change.source_message.content}\n\n请核对模型是否正确理解原文及金额单位。仅在确认后写入当前档案；旧版本冲突将拒绝保存。`)) {
                 say("changes-status", "已取消确认，未写入。");
                 return;
               }
@@ -763,13 +801,14 @@
         explorer.show(assets);
       }
       await Promise.all([...state.market.values()].map((model) => loadQuote(model)));
-      if (ticket === marketTicket) say("market-status", state.market.size ? "" : "暂无结果，请重新搜索或切换分类。");
+      if (ticket === marketTicket) explorer.restoreNote();
     } catch (error) { if (ticket === marketTicket) say("market-status", error.message, "error"); }
   }
   $("market-reload").addEventListener("click", loadMarket);
 
   const tabs = [...document.querySelectorAll("[data-tab]")];
   function activateTab(button) {
+    if (button.dataset.tab !== "chat" && !$("panel-chat").hidden) memoryView.leave(state.active);
     for (const tab of tabs) {
       const selected = tab === button;
       tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1;
@@ -818,6 +857,8 @@
       }
     });
   }
-  const loadDashboard = dashboardView({$, api, node, say, time, icon});
+  const memoryView = financialMemory({$, api, node, say, time, state, drawSummary, describeOperations,
+    loadSession, loadChanges, loadOverview, refresh: () => loadDashboard()});
+  const loadDashboard = dashboardView({$, api, node, say, time, icon, ask: memoryView.ask});
   loadDashboard();
 })();

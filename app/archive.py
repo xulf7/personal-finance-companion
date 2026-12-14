@@ -1,6 +1,6 @@
 """显式归档：完整轮次分段、来源与候选契约校验、短事务提交。"""
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 import json
 from uuid import uuid4
 
@@ -26,13 +26,16 @@ candidates 每项为 {"source_message_id":"原始用户消息ID","evidence":"完
 结合本次用户原文、已完成轮次及当前SP理解语义，不要求用户使用“改为”“设为”等固定句式。
 仅在用户明确陈述自己的财务状态或明确要求变更时提取；假设、举例、转述他人、助手建议、未决定计划不提取。
 意图、新值、金额口径或币种不能确定时省略该候选，不猜测；候选是供用户核对的建议，不是已确认状态。
-只支持 set_finances（currency、values，字段 income/expenses/cash/debt/savings_budget/investment_budget）和 set_risk（value low/medium/high/null）。
+基础操作支持 set_finances（currency、values，字段 income/expenses/cash/debt/savings_budget/investment_budget）和 set_risk（value low/medium/high/null）。
 operations 精确示例：[{"op":"set_finances","currency":"CNY","values":{"investment_budget":"900.00"}}] 或 [{"op":"set_risk","value":"medium"}]。字段名必须为 op，禁止 type、action 或额外字段。
 金额输出契约：按币种基本单位给出非负十进制字符串，不带千分位、币种符号、空格或“万/亿”等倍率，币种单独放currency。
 例如用户明确说“投资预算就900吧，单位是万元”，CNY明确时investment_budget必须返回"9000000"，不得返回"900"或"900万元"。
 已知零返回"0"或"0.00"；用户明确表示未知/清除数值时返回null，不用0替代未知。金额最多两位有效小数、整数部分最多18位，不舍入。
 先理解完整金额及单位再精确规范化；币种只取明确语境或当前SP，不隐含换汇。SP币种已确定时不得用其他币种创建基础金额候选。
-同一用户消息最多一个候选，合并其中操作；目标、持仓、删除及任意代码均不支持自动提取。
+同一用户消息最多一个候选，合并其中操作；持仓、删除及任意代码均不支持自动提取。
+另支持以下两类目标操作（每项放在 operations 数组里）。按用户明确意图填写，不为假设、举例、讨论或维持原计划生成候选。
+新建示例 {"op":"create_goal","values":{"name":"日本旅行","currency":"CNY","target_amount":"12000","saved_amount":"3000","monthly_contribution":"1500","target_date":"2027-06-30"}}。不生成id。名称和币种必填，其余未提供可省略。目标月投入不是总体储蓄预算。未要求创建而仅考虑旅行的归入plans。
+修改示例 {"op":"update_goal","goal_id":"从current_confirmed_sp.goals复制id","name":"复制现有完整名称","values":{"saved_amount":"4500"}}。有多个目标时用户原文必须逐字包含完整目标名称，模糊指代不可分配给多个目标。必须唯一匹配目标，不确定时只记unresolved。仅写明确变更的字段，可改名称、目标金额、已存、月投入、目标日期，不改币种。明确清空才传null。日期仅使用能确定的YYYY-MM-DD。金额用目标币种十进制字符串。
 例如“如果以后改成900”只能放plans，不能生成候选；“把每月投资预算改为900，因为日常支出减少了”可提取预算900，原因进入reasons。
 """
 
@@ -145,6 +148,9 @@ class ArchiveService:
                     raise InvalidState("可归档范围已变化，请重新读取会话后再操作")
                 sp = store.get_profile()
                 profile = {key: sp[key] for key in ("version", "currency", "risk_preference", *FINANCE_FIELDS)}
+                profile["today_china"] = self.clock().astimezone(timezone(timedelta(hours=8))).date().isoformat()
+                profile["goals"] = sp["goals"][:20]
+                profile["goals_truncated"] = len(sp["goals"]) > 20
                 object_id, at = uuid4().hex, self._at()
                 conn.execute("INSERT INTO archive_requests (id,conversation_id,first_sequence,last_sequence,profile_json,status,attempt_id,lease_until,created_at,updated_at) VALUES (?,?,?,?,?,'running','','',?,?)",
                              (object_id, conversation_id, messages[0]["sequence"], messages[-1]["sequence"], canonical(profile), at, at))
@@ -161,6 +167,34 @@ class ArchiveService:
             "current_confirmed_sp": batch["profile"], "messages": [{key: m[key] for key in ("id", "sequence", "role", "content")} for m in batch["messages"]]})}]
 
     @staticmethod
+    def _goal_candidate(raw, profile):
+        goals = profile.get("goals")
+        if goals is None or profile.get("goals_truncated"):
+            raise ValidationError("目标快照不完整")
+        creating = raw["op"] == "create_goal"
+        exact_keys(raw, ("op", "values") if creating else ("op", "goal_id", "name", "values"), "目标候选")
+        patch = raw["values"]
+        allowed = {"name", "target_amount", "saved_amount", "monthly_contribution", "target_date"}
+        if creating:
+            allowed.add("currency")
+        if not isinstance(patch, dict) or not patch or not set(patch) <= allowed or any(
+                v is not None and not isinstance(v, str) for v in patch.values()):
+            raise ValidationError("目标字段不合法")
+        if creating:
+            goal = dict(id=uuid4().hex, target_amount=None, saved_amount=None,
+                        monthly_contribution=None, target_date=None)
+        else:
+            matches = [g for g in goals if g["name"] == raw["name"]]
+            if len(matches) != 1 or matches[0]["id"] != raw["goal_id"]:
+                raise ValidationError("必须唯一匹配已有目标")
+            goal = matches[0]
+        change = operations([{"op": "set_goal", "goal": {**goal, **patch}}])[0]
+        updated = change["goal"]
+        if any(g["name"] == updated["name"] and g["id"] != updated["id"] for g in goals):
+            raise ValidationError("目标重名")
+        return change if goal != updated else None
+
+    @staticmethod
     def _candidate(item, sources, profile):
         """验证模型输出契约及引用；不从自然语言重新推断意图或数值。"""
         exact_keys(item, ("source_message_id", "evidence", "operations"), "候选")
@@ -168,9 +202,29 @@ class ArchiveService:
         source = sources.get(source_id)
         if not source or source['role'] != 'user' or item['evidence'] != source['content']:
             raise ValidationError("候选必须引用本次用户消息全文")
-        changes = operations(item['operations'])
+        raw_ops = item['operations']
+        if not isinstance(raw_ops, list) or not 1 <= len(raw_ops) <= 100:
+            raise ValidationError("候选操作数量无效")
         checked, fields, candidate_currency = [], set(), profile['currency']
-        for raw, change in zip(item['operations'], changes):
+        for raw in raw_ops:
+            if isinstance(raw, dict) and raw.get("op") in ("create_goal", "update_goal"):
+                change = ArchiveService._goal_candidate(raw, profile)
+                if change and raw["op"] == "update_goal" and len(profile["goals"]) > 1:
+                    name = raw["name"]
+                    # 多目标时核对来源中的名称证据，避免把较长名称匹配为其子串。
+                    if name not in source["content"] or any(
+                        name != g["name"] and name in g["name"] and g["name"] in source["content"]
+                        for g in profile["goals"]
+                    ):
+                        continue
+                if change:
+                    key = ("goal", change["goal"]["name"])
+                    if key in fields or change["goal"]["id"] in fields:
+                        raise ValidationError("重复目标操作")
+                    fields.update((key, change["goal"]["id"]))
+                    checked.append(change)
+                continue
+            change = operations([raw])[0]
             if change['op'] == 'set_finances':
                 if any(v is not None and not isinstance(v, str) for v in raw['values'].values()):
                     raise ValidationError("候选金额必须为十进制字符串或null")
@@ -189,7 +243,7 @@ class ArchiveService:
                 if change['value'] != profile['risk_preference']:
                     checked.append(change)
             else:
-                raise ValidationError("归档候选仅支持基础金额和风险偏好，字段不能重复")
+                raise ValidationError("不支持的归档候选或重复字段")
         return source_id, checked
 
     def _validate(self, result, batch):

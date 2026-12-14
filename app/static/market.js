@@ -12,6 +12,12 @@ function marketExplorer({$, api, node, say, time, assets, models, loadQuote, dra
   $("market-mode").textContent = demo ? "模拟目录 · 搜索 DEMO001、黄金或白银。全部为虚构样例。" :
     "AKShare · 沪深 A 股、常用指数、基金净值与上金所日线。首次搜索可能需要加载代码表。";
 
+  let notice = ["", ""];
+  function restoreNote() { say("market-status", ...notice); }
+  function notify(message, tone = "") {
+    notice = [message, tone];
+    restoreNote();
+  }
   function show(items) {
     models.clear();
     $("market-list").replaceChildren();
@@ -24,7 +30,7 @@ function marketExplorer({$, api, node, say, time, assets, models, loadQuote, dra
   async function search() {
     const ticket = ++searchId;
     const query = $("market-query").value.trim();
-    say("market-status", "正在查找资产…");
+    notify("正在查找资产…");
     show([]);
     try {
       let items, note = "";
@@ -42,10 +48,10 @@ function marketExplorer({$, api, node, say, time, assets, models, loadQuote, dra
         if (result.unavailable.length) note += " 部分代码表加载失败，结果可能不完整，请稍后重新搜索。";
       }
       show(items);
-      say("market-status", note, note ? "warning" : "");
+      notify(note, note ? "warning" : "");
       await Promise.all([...models.values()].map(m => loadQuote(m)));
     } catch (err) {
-      if (ticket === searchId) say("market-status", err.message + " 请重新搜索。", "error");
+      if (ticket === searchId) notify(err.message + " 请重新搜索。", "error");
     }
   }
   function select(next) {
@@ -132,10 +138,24 @@ function marketExplorer({$, api, node, say, time, assets, models, loadQuote, dra
     body.append(node("p", "自然日窗口 " + h.start + " 至 " + h.end + (row ? " · 获取于 " + time(row.fetched_at) : "") +
       "。非实时，按有效首尾值计算，未计分红及费用，不代表实际收益。", "hint"));
   }
-  return {show, open};
+  return {show, open, restoreNote};
 }
 
 // 金额与涨跌均直接显示后端文本。仅在换算屏幕坐标时使用 Number。
+function priceTicks(low, high) {
+  const spread = high - low;
+  const steps = spread < 4n ? Number(spread) : 4;
+  const values = Array.from({length: steps + 1}, (_, i) => high - spread * BigInt(i) / BigInt(steps || 1));
+  for (let places = steps ? 2 : 8; places <= 8; places++) {
+    const scale = 10n ** BigInt(8 - places);
+    const ticks = values.map(value => {
+      const digits = String((value + scale / 2n) / scale).padStart(places + 1, "0");
+      return {value, label: (digits.slice(0, -places) + "." + digits.slice(-places)).replace(/\.?0+$/, "")};
+    });
+    if (new Set(ticks.map(t => t.label)).size === ticks.length) return ticks;
+  }
+}
+
 function plot(host, points, unit, node) {
   const w = Math.max(220, host.clientWidth), h = 195, pad = 10;
   function svg(tag, attrs) {
@@ -147,14 +167,14 @@ function plot(host, points, unit, node) {
   const dates = points.map(p => Date.parse(p.date));
   const values = points.map(p => BigInt(p.value.replace(".", "")));
   const low = values.reduce((a,b) => a < b ? a : b), high = values.reduce((a,b) => a > b ? a : b);
-  const left = 65;
+  const levels = priceTicks(low, high);
+  const left = Math.max(48, ...levels.map(t => t.label.length * 7 + 8));
   const xs = dates.map(d => left + (w-left-pad)*(d-dates[0])/(dates.at(-1)-dates[0]));
   const ys = values.map(v => high === low ? h/2 : h-pad-(h-2*pad)*Number(v-low)/Number(high-low));
-  for (let i=0; i<=4; ++i) {
-    const y = pad + i*(h-2*pad)/4;
+  for (const {label, value} of levels) {
+    const y = high === low ? h/2 : pad + (h-2*pad)*Number(high-value)/Number(high-low);
     const tick = svg("text", {x:0,y:y+4,fill:"#496366","font-size":11});
-    const level = high - (high-low)*BigInt(i)/4n;
-    if (high !== low || i === 2) tick.textContent = String(Number((Number(level)/1e8).toPrecision(5)));
+    tick.textContent = label;
     canvas.append(tick,svg("line",{x1:left,x2:w,y1:y,y2:y,stroke:"#dce9e5","stroke-dasharray":"4 4"}));
   }
   const path = xs.map((x,i) => (i ? "L" : "M") + x + " " + ys[i]).join(" ");
