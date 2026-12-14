@@ -166,6 +166,36 @@ blockquote { border-left:3px solid #bbd9cf; background:#f6f9f9; padding:10px 14p
 i.silver { color:#4e6570; background:#edf1f5; }
 i.index { color:#1971a3; background:#e5f4fb; }
 
+#market-search { display:grid; gap:12px; grid-template-columns:minmax(0,1fr) auto; }
+#market-query { background:white; }
+#market-types,#market-periods { display:flex; gap:6px; grid-column:1/-1; }
+#market-types button,#market-periods button { background:transparent; color:#526468; min-height:36px; padding:6px 16px; }
+#market-types button:hover,#market-periods button:hover { background:#e1eeeb; }
+#market-types [aria-pressed=true],#market-periods [aria-pressed=true] { background:var(--mint); color:#005446; border-color:#9cdaca; }
+#market-mode { margin:10px 0 16px; }
+.market-help { margin-top:16px; }
+.market-card .open-trend { padding:0; min-height:30px; color:var(--green); background:transparent; font-size:13px; }
+.market-card .open-trend:hover { background:transparent; text-decoration:underline; }
+#market-detail { width:min(720px,94vw); max-height:90dvh; }
+#market-close { flex:none; }
+#market-detail p { margin:10px 0; }
+.trend-stats { display:grid; grid-template-columns:1.2fr 1fr .8fr; gap:12px; background:#eef8f5; border-radius:12px; padding:14px; }
+.trend-stats b { display:block; color:#005446; font-size:18px; }
+.trend-plot output { display:block; font-size:14px; font-weight:600; white-space:pre-wrap; color:#006551; }
+.trend-plot svg { display:block; width:100%; touch-action:pan-y; }
+.trend-plot input { accent-color:var(--green); padding:0; margin:0; height:24px; }
+@media(max-width:560px) {
+  #market-types { gap:2px; justify-content:space-between; flex-wrap:wrap; }
+  #market-types button { padding:6px; font-size:13px; }
+  #market-detail { padding:16px; }
+  #market-detail h2 { font-size:17px; }
+  .trend-stats { grid-template-columns:1fr 1fr; gap:6px; padding:10px; }
+  .trend-stats div:first-child { grid-column:1/-1; }
+  .trend-stats b { font-size:15px; }
+  .trend-stats div:first-child b { font-size:20px; }
+  #market-detail .actions { margin-top:10px; }
+}
+
 /* 会话 */
 .chat-shell { padding:0; display:grid; grid-template-columns:255px 1fr; height:calc(100dvh - 146px); min-height:540px; overflow:hidden; }
 aside { background:#fafcfc; border-right:1px solid var(--line); padding:24px 16px; overflow:auto; }

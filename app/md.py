@@ -2,10 +2,10 @@
 
 from datetime import date, datetime, timedelta, timezone
 
-from . import db
+from . import db, md_catalog, md_history
 from .config import Config
 from .errors import SchemaError, ValidationError
-from .md_provider import ASSETS, Provider, provider_for_id
+from .md_provider import ASSETS, CHINA, AkShareProvider, MockProvider, Provider, provider_for_id
 from .validation import decimal_text, exact_keys, text
 
 QUOTE_FIELDS = ("asset_id", "metric", "value", "currency", "unit", "provider_id",
@@ -87,11 +87,39 @@ class MDService:
         return [{**asset.describe(), "provider_id": self.provider_id,
                  "is_simulated": self.is_simulated} for asset in self.assets]
 
-    def _asset(self, asset_id, metric):
+    def asset(self, asset_id, metric):
         for asset in self.assets:
             if asset.asset_id == asset_id and asset.metric == metric:
                 return asset
-        raise UnsupportedAsset("不支持的资产或指标；请使用 list_assets() 中的完整资产标识与指标")
+        if isinstance(self.provider, AkShareProvider):
+            asset = md_catalog.resolve(asset_id)
+            if not asset and isinstance(asset_id, str) and asset_id.startswith(("cn:stock:", "cn:fund:")):
+                # 重启后读取已验证的动态资产，无须为自选列表下载目录。
+                with db.connection(self.database_path) as conn:
+                    saved = conn.execute("SELECT * FROM md_assets WHERE asset_id=?", (asset_id,)).fetchone()
+                if saved:
+                    asset = md_catalog.security(saved["asset_type"], saved["code"],
+                                                saved["display_name"].removesuffix(" " + saved["code"]))
+                    if asset.asset_id != asset_id:
+                        raise SchemaError("已保存的代码与市场不匹配")
+            if asset and asset.metric == metric:
+                return asset
+        raise UnsupportedAsset("不支持的资产或指标；请先搜索并选择完整资产标识与指标")
+
+    def search(self, query, kind=""):
+        return md_catalog.search(self.provider, query, kind)
+
+    def history(self, asset_id, metric, days, *, refresh=False):
+        if type(days) is not int or days not in (30, 90, 365):
+            raise ValidationError("区间须为 30、90 或 365 个自然日")
+        result = self.query(asset_id, metric, force_refresh=refresh, history=True)
+        row = result["data"]
+        end = utc(self.clock()).astimezone(CHINA).date()
+        points = md_history.series(self.database_path, row)
+        if row and isinstance(self.provider, MockProvider):
+            end = date.fromisoformat(row["data_time"][:10])
+            points = md_history.sample(row)
+        return {**result, "history": md_history.summarize(points, end, days)}
 
     def _row(self, conn, asset):
         row = conn.execute(
@@ -112,25 +140,34 @@ class MDService:
         return {"data": row, "cache_status": state, "refresh_status": refresh_status, "error": error}
 
     def read_cache(self, asset_id, metric):
-        asset = self._asset(asset_id, metric)
+        asset = self.asset(asset_id, metric)
         at = utc(self.clock())
         with db.connection(self.database_path) as conn:
             row = self._row(conn, asset)
         return self._result(row, at, "not_requested")
 
-    def query(self, asset_id, metric, *, force_refresh=False):
+    def query(self, asset_id, metric, *, force_refresh=False, history=False):
         if type(force_refresh) is not bool:
             raise ValidationError("force_refresh 必须为布尔值")
-        asset = self._asset(asset_id, metric)
+        asset = self.asset(asset_id, metric)
+        if isinstance(self.provider, AkShareProvider):
+            with md_history.fetch_slots[hash(asset.asset_id) % len(md_history.fetch_slots)]:
+                return self._query(asset, force_refresh, history)
+        return self._query(asset, force_refresh, False)
+
+    def _query(self, asset, force_refresh, history):
+        metric = asset.metric
         started = utc(self.clock())
         with db.connection(self.database_path) as conn:
             previous = self._row(conn, asset)
         cached = self._result(previous, started, "not_needed")
-        if not force_refresh and cached["cache_status"] == "fresh":
+        if not force_refresh and cached["cache_status"] == "fresh" and (
+                not history or md_history.series(self.database_path, previous)):
             return cached
         # 此时读连接已经关闭；即使提供器响应缓慢，也不占用写锁。
         try:
             payload = self.provider.fetch(asset, metric)
+            points = getattr(payload, "points", None)
         except ValidationError as exc:
             return self._failure(asset, "invalid_response", str(exc))
         except Exception as exc:
@@ -175,6 +212,8 @@ class MDService:
                  incoming["fetched_at"], incoming["expires_at"], revision),
             )
             row = self._row(conn, asset)
+        if points:
+            md_history.series(self.database_path, row, points)
         return self._result(row, fetched, "updated")
 
     def _failure(self, asset, code, message):

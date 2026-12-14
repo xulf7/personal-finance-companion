@@ -108,6 +108,13 @@ PRECIOUS_METAL_ASSETS = (
 REAL_CATALOG_ASSETS = REAL_ASSETS + PRECIOUS_METAL_ASSETS
 
 
+class DailyQuote(dict):
+    """保持 fetch 的行情字段契约，序列仅供同次缓存提交使用。"""
+    def __init__(self, quote, points):
+        super().__init__(quote)
+        self.points = points
+
+
 class AkShareProvider:
     provider_id = "akshare-real-daily-v1"
     is_simulated = False
@@ -117,7 +124,11 @@ class AkShareProvider:
         self.clock = clock
 
     def fetch(self, asset, metric):
-        if asset not in self.assets or metric != asset.metric:
+        from .md_catalog import resolve
+        if asset.asset_id.startswith(("cn:stock:", "cn:fund:")) and not resolve(asset.asset_id):
+            from .md_catalog import directory
+            directory(asset.asset_type, True)
+        if resolve(asset.asset_id) != asset or metric != asset.metric:
             raise ValidationError("真实提供器不支持该资产或指标")
         now = self.clock()
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
@@ -130,28 +141,29 @@ class AkShareProvider:
         # 1.20.18 使用的 AKShare 函数均无 timeout 参数，沿用其原生 HTTP 默认 (10, 60) 秒。
         # 不修改全局网络库/配置，不额外重试，不失败回退 mock。
         if asset.asset_type == "stock" and metric == "price":
-            frame = ak.stock_zh_a_hist(symbol=asset.code, period="daily",
-                                       start_date=(close_day - timedelta(days=45)).strftime("%Y%m%d"),
-                                       end_date=close_day.strftime("%Y%m%d"), adjust="")
-            value, day = latest_daily(frame, "日期", "收盘", local.date(), close_day)
+            symbol = ("sh" if asset.market == "SHA" else "sz") + asset.code
+            frame = ak.stock_zh_a_hist_tx(symbol=symbol, adjust="",
+                                          start_date=(local.date() - timedelta(days=364)).strftime("%Y%m%d"),
+                                          end_date=close_day.strftime("%Y%m%d"))
         elif asset.asset_type == "index" and metric == "index_level":
-            frame = ak.stock_zh_index_daily(symbol="sh" + asset.code)
-            value, day = latest_daily(frame, "date", "close", local.date(), close_day)
+            frame = ak.stock_zh_index_daily(symbol=("sz" if asset.market == "SZS" else "sh") + asset.code)
         elif asset.asset_type == "fund" and metric == "nav":
             frame = ak.fund_open_fund_info_em(symbol=asset.code, indicator="单位净值走势")
-            value, day = latest_daily(frame, "净值日期", "单位净值", local.date(), local.date())
+            close_day = local.date()
         elif asset.asset_type == "commodity" and metric == "spot_price":
             frame = ak.spot_hist_sge(symbol=asset.code)
-            value, day = latest_daily(frame, "date", "close", local.date(), close_day)
         else:
             raise ValidationError("真实提供器不支持该资产或指标")
-        return {
+        columns = ("净值日期", "单位净值") if asset.asset_type == "fund" else ("date", "close")
+        points = daily_points(frame, *columns, local.date(), close_day, asset.code)
+        day, value = points[-1]
+        return DailyQuote({
             "asset_id": asset.asset_id, "metric": metric,
             "value": value,
             "currency": asset.currency, "unit": asset.unit,
             "provider_id": self.provider_id, "is_simulated": self.is_simulated,
             "data_time_kind": "date", "data_time": day,
-        }
+        }, points)
 
 
 def upstream_decimal(value):
@@ -183,7 +195,7 @@ def source_date(value):
     return result
 
 
-def latest_daily(frame, date_column, value_column, today, cutoff):
+def daily_points(frame, date_column, value_column, today, cutoff, code):
     """逐行校验日期/数值，按日期取最新；不靠上游排序，不跳过坏值冒充成功。"""
     if frame is None or frame.empty:
         raise ValidationError("上游返回空数据")
@@ -191,6 +203,9 @@ def latest_daily(frame, date_column, value_column, today, cutoff):
         raise ValidationError("上游缺少日期或数值字段")
     rows = {}
     for row in frame.to_dict(orient="records"):
+        for field in ("股票代码", "基金代码", "代码", "code", "symbol"):
+            if field in row and str(row[field]) != code:
+                raise ValidationError("上游标识与请求不一致")
         day = source_date(row[date_column])
         value = upstream_decimal(row[value_column])
         if day > today:
@@ -198,11 +213,10 @@ def latest_daily(frame, date_column, value_column, today, cutoff):
         if day in rows and rows[day] != value:
             raise ValidationError("同一数据日期存在不同数值，无法确定最新记录")
         rows[day] = value
-    available = [day for day in rows if day <= cutoff]
+    available = sorted(day for day in rows if today - timedelta(days=364) <= day <= cutoff)
     if not available:
         raise ValidationError("上游暂无已完成日期的数据")
-    latest = max(available)
-    return rows[latest], latest.isoformat()
+    return [(day.isoformat(), rows[day]) for day in available]
 
 
 def provider_for_id(provider_id, *, clock=utc_now):

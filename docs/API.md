@@ -98,7 +98,7 @@ PATCH 示例（虚构修改，需使用实际读取到的版本）：
 | 工具 | 必填参数与边界 | 结果 |
 | --- | --- | --- |
 | search_history | keyword非空文本1–80字符；limit整数1–5 | ok/matched/records，最新覆盖版本的摘要摘录，含id、conversation_id、version、first/last_sequence、created_at及会话标题 |
-| query_market | asset_id为当前目录完整ID；metric为该资产支持指标 | ok、asset、data、display_unit、cache_status、refresh_status、error、notice；data沿用MD规范，无数据为null |
+| query_market | query 为名称或代码，kind 可选。也支持 asset_id 和 metric。可加 days 查询区间 | ok、asset、data、display_unit、cache_status、refresh_status、error、notice；data沿用MD规范，无数据为null |
 | calculate_savings | target/saved/monthly三个输入对象，见下例 | inputs含来源/币种/SP版本、gap精确文本、months整数或null、status、缺项/口径说明 |
 
 计算工具模型参数示例（不是新的公开请求体）：
@@ -188,11 +188,18 @@ missing_input、currency_mismatch、unreachable表示工具正常执行但没有
 
 外层 data 是统一 HTTP 包装，内层 data 是 MD 记录或 null。保留三种缓存状态 fresh/stale/missing 与五种刷新状态 not_requested/not_needed/updated/failed/superseded；错误仍含 code/message。GET 不获取、不延长有效期，页面渲染也不会偷偷调用刷新。股票价格为货币/股、基金净值为货币/份、指数点位为 points 且 currency=null，不相互冒充。
 
-三个接口统一通过 `MDService.from_app(app)` 选择目录和提供器；配置默认 `MD_PROVIDER_ID=mock-fixed-v1`，显式选择 `akshare-real-daily-v1` 后返回五个真实资产（股票、指数、基金、黄金 Au99.99、白银 Ag(T+D)）。配置错误在应用创建时明确报错，不回退。环境变量切换、重启和 CLI 查看方法见 [README](../README.md#akshare-真实日线切换刷新与查看)。请求体不允许临时指定其他提供器，须使用当前目录完整 ID；跨模式的 ID 返回 400。
+市场接口统一通过 `MDService.from_app(app)` 选择目录和提供器；配置默认 `MD_PROVIDER_ID=mock-fixed-v1`，显式选择 `akshare-real-daily-v1` 后默认返回五个真实资产（股票、指数、基金、黄金 Au99.99、白银 Ag(T+D)）。配置错误在应用创建时明确报错，不回退。环境变量切换、重启和 CLI 查看方法见 [README](../README.md#akshare-真实日线切换刷新与查看)。请求体不允许临时指定其他提供器，须使用当前目录完整 ID；跨模式的 ID 返回 400。
 
-真实刷新示例：`{"asset_id":"cn:stock:SHA:600519","metric":"price"}`。真实记录 `provider_id=akshare-real-daily-v1`、`is_simulated=false`、`data_time_kind=date`。茅台为东方财富不复权日线收盘价，上证为新浪日线收盘点位，001186 为天天基金/东方财富正式单位净值；Au99.99 与 Ag(T+D) 通过上海黄金交易所历史日线读取，页面说明对应上游。北京时间 15:00 前排除股票/指数当日 K 线，15:30 前排除两项贵金属当日日线，基金允许公布延迟。数据日期与 fetched_at 分开，不保证日期等于今天。
+真实刷新示例：`{"asset_id":"cn:stock:SHA:600519","metric":"price"}`。真实记录 `provider_id=akshare-real-daily-v1`、`is_simulated=false`、`data_time_kind=date`。茅台为腾讯证券不复权日线收盘价，上证为新浪日线收盘点位，001186 为天天基金/东方财富正式单位净值；Au99.99 与 Ag(T+D) 通过上海黄金交易所历史日线读取，页面说明对应上游。北京时间 15:00 前排除股票/指数当日 K 线，15:30 前排除两项贵金属当日日线，基金允许公布延迟。数据日期与 fetched_at 分开，不保证日期等于今天。
 
 默认 TTL 300 秒，`fetched_at <= now < expires_at` 才 fresh，到期即 stale。fresh 不等于实时，必须显示模拟标记、数据时间和来源；基金只有日期时保留日期语义。响应错误时旧记录、获取时间和过期时间不变；有旧缓存则返回旧值及错误，无旧值则 data=null、missing、failed，不用 0 替代。superseded 返回已经保存的缓存及提示，不自动循环重试。提供器异常详情替换为安全中文提示，错误 code 与状态不丢失。
+
+### 搜索及历史日线（T10.3）
+
+- POST `/api/market/search`，JSON 示例 `{"query":"000001","kind":""}`。两字段必需，query 最长 80 字，空值列出常用资产。kind 为空、stock、index、fund 或 commodity。返回 items（沿用 assets 结构，最多 20 项，精确项在前）、total、exact（精确匹配数）及 unavailable（加载失败的类别）。搜索可能请求目录，不获取个股行情。不能用模糊命中或同码候选自动认定标的。
+- POST `/api/market/history`，JSON 示例 `{"asset_id":"cn:index:SHS:000300","metric":"index_level","days":90,"refresh":false}`。days 仅接受整数 30、90、365，refresh 必须为布尔值。false 按需取数，true 强制刷新。动态标的先搜索，再原样提交完整 ID 及指标。旧的 cache 和 refresh 也可使用已识别的 ID。
+- 在原行情结果上新增 history，包含 days、start/end（含边界的自然日窗口）、count、points（按日期升序的 date/value 对象）、first/last、change、percent。无有效点时首尾为 null，不足两点不计算变化，首值为零不计算百分比。percent 为百分数文本，如 "1.25" 表示 1.25%。窗口无点时 data 仍可能含过去的最新缓存，须检查日期及错误。
+- 聊天 query_market 沿用同一后端。query + 可选 kind 与原 asset_id + metric 二选一，省略 days 时只查最新。非唯一时返回候选请用户确认。历史工具结果去除 points，保留首尾及区间统计，单项调用一次，沿用原工具上限。
 
 ## 上手与检查
 

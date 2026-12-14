@@ -701,7 +701,9 @@
     const simulated = quote?.is_simulated ?? asset.is_simulated;
     const {metric, unit, currency} = asset.metrics[0];
     const units = {currency_per_share: currency + "/股", currency_per_unit: currency + "/份", points: "点", cny_per_gram: "CNY/克", cny_per_kg: "CNY/千克"};
-    const upstream = {stock: "东方财富 · 不复权收盘", index: "新浪财经", fund: "天天基金 / 东方财富", commodity: "上海黄金交易所"};
+    // v5 茅台旧缓存仅记录 AKShare，无法反推具体上游。
+    const legacy = asset.asset_id === "cn:stock:SHA:600519" && quote && result.refresh_status !== "updated";
+    const upstream = {stock: legacy ? "不复权收盘" : "腾讯证券 · 不复权收盘", index: "新浪财经", fund: "天天基金 / 东方财富", commodity: "上海黄金交易所"};
     const type = asset.asset_type;
     const name = node("div", undefined, "asset");
     const symbol = node("i", undefined, type + (unit === "cny_per_kg" ? " silver" : ""));
@@ -709,6 +711,11 @@
     const label = node("div");
     const product = type !== "commodity" ? metricNames[metric] : unit === "cny_per_kg" ? "延期交收合约 · 日线收盘" : "现货实盘 · 日线收盘";
     label.append(node("h3", asset.display_name), node("p", product, "meta"));
+    const open = node("button", "查看走势 ›", "open-trend");
+    open.type = "button";
+    open.setAttribute("aria-label", asset.display_name + " 查看走势");
+    open.addEventListener("click", () => explorer.open(model));
+    label.append(open);
     name.append(symbol, label);
     const price = node("div", undefined, "price");
     price.append(node("b", quote ? grouped(quote.value) : loading ? "读取中…" : "暂无数据", "quote-value"), node("span", units[unit], "meta"));
@@ -743,22 +750,20 @@
     } catch (error) { if (ticket === model.sequence) model.error = error.message; }
     finally { if (ticket === model.sequence) { model.refreshing = false; model.loading = false; drawMarket(model); } }
   }
+  let explorer;
   let marketTicket = 0;
   async function loadMarket() {
     const ticket = ++marketTicket;
     say("market-status", "正在读取资产目录与缓存…");
     try {
-      if (!state.market.size) {
+      if (!explorer) {
         const assets = await api("/market/assets");
         if (ticket !== marketTicket) return;
-        $("market-list").replaceChildren();
-        for (const asset of assets) {
-          const model = {asset, card: node("article", undefined, "card market-card"), sequence: 0, result: null};
-          state.market.set(asset.asset_id, model); $("market-list").append(model.card);
-        }
+        explorer = marketExplorer({$, api, node, say, time, assets, models: state.market, loadQuote, drawMarket});
+        explorer.show(assets);
       }
       await Promise.all([...state.market.values()].map((model) => loadQuote(model)));
-      if (ticket === marketTicket) say("market-status", "");
+      if (ticket === marketTicket) say("market-status", state.market.size ? "" : "暂无结果，请重新搜索或切换分类。");
     } catch (error) { if (ticket === marketTicket) say("market-status", error.message, "error"); }
   }
   $("market-reload").addEventListener("click", loadMarket);

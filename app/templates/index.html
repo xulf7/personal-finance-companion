@@ -7,6 +7,7 @@
   <title>Personal Finance Companion</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='market.js') }}"></script>
   <script defer src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
 <body data-api-root="{{ request.script_root }}/api">
@@ -139,8 +140,25 @@
     </section>
     <section id="panel-market" role="tabpanel" aria-labelledby="tab-market" hidden>
       <div class="heading"><div><h1>市场数据</h1><p>历史日线与基金净值 · 非实时报价</p></div><div class="actions"><button class="secondary" id="market-reload" aria-label="重新读取缓存" title="重新读取缓存">{{ icon('reload') }}<span>重新读取缓存</span></button></div></div>
-      <p class="notice">{{ icon('info') }}<span>进入本页或重新读取只查看本地缓存。手动刷新会请求行情提供器，AI 助手查询时也可能获取缺失或过期的行情。模拟数据仅供演示。</span></p>
+      <form id="market-search">
+        <input id="market-query" type="search" maxlength="80" aria-label="资产名称或代码" placeholder="输入资产名称或代码">
+        <button>搜索</button>
+        <div id="market-types" role="group" aria-label="资产分类">
+          {% for kind,label in [('', '全部'),('stock','股票'),('index','指数'),('fund','基金'),('commodity','贵金属'),('saved','自选')] %}
+          <button type="button" data-kind="{{ kind }}" aria-pressed="{{ 'true' if not kind else 'false' }}">{{ label }}</button>
+          {% endfor %}
+        </div>
+      </form>
+      <p class="hint" id="market-mode"></p>
+      <dialog id="market-detail" aria-labelledby="market-title">
+        <div class="section-heading"><h2 id="market-title"></h2><button type="button" class="secondary" id="market-close">关闭</button></div>
+        <div id="market-periods">{% for n,label in [(30,'30 日'),(90,'90 日'),(365,'一年')] %}<button data-days="{{ n }}">{{ label }}</button>{% endfor %}</div>
+        <p role="status" id="series-status"></p>
+        <div id="series-body"></div>
+        <div class="actions"><button id="market-star" class="secondary"></button><button id="series-refresh">刷新行情</button></div>
+      </dialog>
       <p id="market-status" role="status" aria-live="polite"></p><div id="market-list"></div>
+      <p class="notice market-help">{{ icon('info') }}<span>进入本页或重新读取只查看本地缓存。搜索可能加载代码表。查看走势或 AI 助手查询时可能获取缺失或过期的行情，手动刷新会请求提供器。模拟数据仅供演示。</span></p>
     </section>
   </main>
   <dialog id="about-dialog" aria-label="关于本地数据">
