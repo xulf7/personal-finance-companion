@@ -68,35 +68,37 @@ class PortabilityTests(unittest.TestCase):
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.pop("PYTHONPATH", None)
         opener = build_opener(ProxyHandler({}))
-        with (self.work / "server.log").open("w", encoding="utf-8") as log:
-            process = subprocess.Popen(
-                [sys.executable, "-B", str(root / "run.py"), "--port", str(port)],
-                cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
-            )
-            try:
-                deadline = time.monotonic() + 10
-                while True:
-                    if process.poll() is not None:
-                        self.fail("入口提前退出，请检查启动代码")
-                    try:
-                        with opener.open(f"http://127.0.0.1:{port}/health", timeout=1) as response:
-                            self.assertEqual(response.status, 200)
-                            self.assertEqual(json.load(response), {"status": "ok"})
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            self.fail("等待本地服务超时")
-                        time.sleep(0.05)
-                with opener.open(f"http://127.0.0.1:{port}/", timeout=2) as response:
-                    self.assertIn("Personal Finance Companion", response.read().decode("utf-8"))
-            finally:
-                if process.poll() is None:
-                    process.terminate()
+        # Windows 虚拟环境的启动器退出时，后代进程可能仍持有继承的日志句柄。
+        # 只让父进程写文件。communicate 同时等待进程退出和输出管道 EOF。
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(root / "run.py"), "--port", str(port)],
+            cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                if process.poll() is not None:
+                    self.fail("入口提前退出，请检查启动代码")
                 try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                    with opener.open(f"http://127.0.0.1:{port}/health", timeout=1) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.load(response), {"status": "ok"})
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        self.fail("等待本地服务超时")
+                    time.sleep(0.05)
+            with opener.open(f"http://127.0.0.1:{port}/", timeout=2) as response:
+                self.assertIn("Personal Finance Companion", response.read().decode("utf-8"))
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                output, _ = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                output, _ = process.communicate(timeout=5)
+            (self.work / "server.log").write_bytes(output)
 
     def test_entry_from_project_root(self):
         self.check_server(Config.PROJECT_ROOT, Config.PROJECT_ROOT)

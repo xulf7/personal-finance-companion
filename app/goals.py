@@ -32,6 +32,12 @@ def savings(inputs):
             "message": "按当前条件无法达成：尚有差额且月存入为零" if not monthly else "已按月数向上取整"}
 
 
+def _deposit_date(day, number):
+    """第 1 次计划存入在下月 1 日，日期超界时仍保留精确月数。"""
+    year, month = divmod(day.year * 12 + day.month - 1 + number, 12)
+    return date(year, month + 1, 1).isoformat() if year <= date.max.year else None
+
+
 def plan(goal, as_of=None):
     day = as_of or today()
     inputs = {key: {"value": goal[field], "currency": goal["currency"]}
@@ -40,7 +46,7 @@ def plan(goal, as_of=None):
     result = savings(inputs)
     result.update(as_of=day.isoformat(), months_text=str(result["months"]) if result["months"] is not None else None,
                   progress=None, due_status="no_deadline", deposits=None,
-                  minimum_monthly=None, projected_date=None)
+                  minimum_monthly=None, first_deposit_date=None, projected_date=None)
     deadline = date.fromisoformat(goal["target_date"]) if goal["target_date"] else None
     if deadline:
         slots = max(0, (deadline.year - day.year) * 12 + deadline.month - day.month)
@@ -55,9 +61,8 @@ def plan(goal, as_of=None):
         gap = Decimal(result["gap"])
         months = result["months"]
         if months:
-            year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
-            if year <= 9999:
-                result["projected_date"] = date(year, month + 1, 1).isoformat()
+            result["first_deposit_date"] = _deposit_date(day, 1)
+            result["projected_date"] = _deposit_date(day, months)
         if not gap:
             result.update(due_status="reached", minimum_monthly="0.00" if deadline else None)
         elif deadline:
